@@ -6,7 +6,7 @@
 
 import { useState, useCallback, useEffect } from 'react';
 import { Plus, Trash2, Copy, FileText, ChevronUp, ChevronDown, Eye, EyeOff } from 'lucide-react';
-import type { Editor } from 'tldraw';
+import { PageRecordType, type Editor } from 'tldraw';
 
 interface PagePanelProps {
   editor: Editor | null;
@@ -56,12 +56,10 @@ export default function PagePanel({ editor, isLocked, onShowTopics, excludedPage
 
   const createPage = useCallback(() => {
     if (!editor) return;
-    editor.createPage({ name: `Page ${pages.length + 1}` });
-    // Switch to the newly created page
-    const allPages = editor.getPages();
-    const newPage = allPages[allPages.length - 1];
-    if (newPage) editor.setCurrentPage(newPage.id);
-  }, [editor, pages.length]);
+    const id = PageRecordType.createId();
+    editor.createPage({ id, name: `Page ${editor.getPages().length + 1}` });
+    if (editor.getPage(id)) editor.setCurrentPage(id);
+  }, [editor]);
 
   const deletePage = useCallback((pageId: string) => {
     if (!editor) return;
@@ -147,10 +145,11 @@ export default function PagePanel({ editor, isLocked, onShowTopics, excludedPage
           <span className="text-[9px] text-cyan-500/60">{pages.length}</span>
           <button
             onClick={createPage}
-            className="p-1 bg-white/20 text-white rounded hover:bg-white/30 transition-colors"
+            className="flex items-center gap-1 px-1.5 py-1 text-[10px] font-medium bg-white/20 text-white rounded hover:bg-white/30 transition-colors"
             title="Create new page"
           >
             <Plus className="w-3 h-3" />
+            Add page
           </button>
           {onShowTopics && (
             <button

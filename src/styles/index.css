@@ -1362,9 +1362,11 @@ body.audio-playing-fullscreen button[title*="Switch to"] {
 }
 
 
-/* Hide tldraw toolbar when Audio Sync timeline is open */
+/* Hide canvas controls when they overlap an open timeline or painting mode. */
 .hide-tldraw-toolbar .tlui-toolbar,
-.hide-tldraw-toolbar .tlui-navigation-panel {
+.hide-tldraw-toolbar .tlui-navigation-panel,
+.hide-canvas-editing-toolbar .tlui-main-toolbar,
+.hide-canvas-zoom .tlui-navigation-panel {
   display: none !important;
 }
 

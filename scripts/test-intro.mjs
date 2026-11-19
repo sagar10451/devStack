@@ -18,6 +18,7 @@ const browser = await puppeteer.launch({ executablePath: process.env.CHROME_PATH
 let saved;
 try {
   const page = await browser.newPage();
+  page.on('dialog', dialog => void dialog.accept());
   await page.setRequestInterception(true);
   page.on('request', request => {
     const url = new URL(request.url());
@@ -38,28 +39,23 @@ try {
     mountLesson(lesson);
   }, payload.lesson);
   await page.waitForSelector('.tl-canvas');
-  await page.waitForFunction(() => [...document.querySelectorAll('button')].some(button => button.textContent.trim() === 'Locked'));
-  await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
-  await page.waitForFunction(() => document.querySelector('[data-tool="intro"]') && !document.querySelector('[data-tool="intro"]').disabled);
-  await page.click('[data-tool="intro"]');
   await page.waitForSelector('[data-intro-logo]');
   const first = await page.evaluate(() => {
     const editor = window.__introEditor;
     return { pages: editor.getPages(), shapes: editor.getCurrentPageShapes(), oldShape: editor.getShape('shape:red') };
   });
-  assert.equal(first.pages[0].name, 'Intro');
-  assert.equal(first.pages.length, 3);
+  assert.deepEqual(first.pages.map(p => p.name), ['Intro', 'Page 2', 'Page 3']);
   assert.equal(first.oldShape.x, 0); assert.equal(first.oldShape.y, 0);
+  assert.equal(first.oldShape.parentId, first.pages[1].id);
   assert.equal(first.shapes.filter(shape => shape.type === 'intro-scene').length, 3);
   const introPage = first.pages[0].id;
   const chapter = first.shapes.find(shape => shape.props.role === 'chapter');
-  await page.click('[data-tool="intro"]');
-  assert.equal(await page.evaluate(() => window.__introEditor.getPages().length), 3, 'repeated click must not duplicate the intro');
-  await page.evaluate(() => window.__introEditor.undo());
-  assert.equal(await page.evaluate(() => window.__introEditor.getPages().length), 2, 'undo restores the original page list');
-  await page.evaluate(() => window.__introEditor.redo());
+  await page.waitForFunction(() => window.__introEditor.getIsReadonly());
+  await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
+  await page.waitForFunction(id => window.__introEditor.getCurrentPageId() === id, {}, first.pages[1].id);
+  assert.equal(await page.$('[data-tool="intro"]'), null, 'the intro requires no toolbar action');
+  await page.evaluate(id => window.__introEditor.setCurrentPage(id), introPage);
   await page.waitForSelector('[data-intro-logo]');
-  assert.equal(await page.evaluate(() => window.__introEditor.getPages()[0].id), introPage, 'redo restores the same intro page');
   await page.evaluate(id => window.__introEditor.setEditingShape(id), chapter.id);
   await page.locator('[aria-label="Intro chapter name"]').fill('The Rise of Nationalism in Europe');
   await page.evaluate(() => window.__introEditor.setEditingShape(null));
@@ -93,7 +89,38 @@ try {
   await page.waitForFunction(() => Number(document.querySelector('[data-intro-highlight]')?.dataset.progress) === 1, { timeout: 10000 });
   assert.ok(await page.evaluate(() => document.fullscreenElement !== null || document.documentElement.classList.contains('presenting-mode')), 'Quick Play must run the intro in presentation');
   assert.deepEqual(errors, []);
-  console.log('Intro UI checks passed: insertion, existing content, repeat click, undo/redo, editable title, PNG registration, persistence, manual effects and Quick Play.');
+
+  const reordered = structuredClone(saved);
+  const records = reordered.snapshot.document.store;
+  [records[introPage].index, records[first.pages[1].id].index] = [records[first.pages[1].id].index, records[introPage].index];
+  await page.goto(`${base}/__intro-test`, { waitUntil: 'domcontentloaded' });
+  await page.evaluate(async lesson => {
+    const { mountLesson } = await import('/scripts/intro-test-harness.tsx');
+    mountLesson(lesson);
+  }, reordered);
+  await page.waitForSelector('[data-intro-logo]');
+  assert.deepEqual(await page.evaluate(() => window.__introEditor.getPages().map(p => p.id)), first.pages.map(p => p.id), 'reopening keeps the same intro and page order');
+  assert.equal(await page.evaluate(id => window.__introEditor.getShape(id).props.text, chapter.id), 'The Rise of Nationalism in Europe');
+
+  await page.goto(`${base}/__intro-test`, { waitUntil: 'domcontentloaded' });
+  await page.evaluate(async () => {
+    const { mountLesson } = await import('/scripts/intro-test-harness.tsx');
+    mountLesson(null);
+  });
+  await page.waitForSelector('[data-intro-logo]');
+  const freshPages = await page.evaluate(() => window.__introEditor.getPages());
+  assert.deepEqual(freshPages.map(p => p.name), ['Intro', 'Page 2']);
+  await page.waitForFunction(() => window.__introEditor.getIsReadonly());
+  await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
+  await page.waitForFunction(id => window.__introEditor.getCurrentPageId() === id, {}, freshPages[1].id);
+  assert.equal(await page.evaluate(() => window.__introEditor.getCurrentPageShapeIds().size), 0);
+  await page.click('button[aria-controls="lesson-pages"]');
+  await page.click('#lesson-pages button[title="Create new page"]');
+  await page.waitForFunction(() => {
+    const editor = window.__introEditor;
+    return editor.getPages().length === 3 && editor.getCurrentPage().name === 'Page 3';
+  });
+  console.log('Intro UI checks passed: automatic setup, existing content, Page 2 editing, editable title, PNG registration, reopening, manual effects and Quick Play.');
 } finally { await browser.close(); }
 
 const introPage = Object.values(saved.snapshot.document.store).find(record => record.typeName === 'page' && record.meta?.introPage).id;
@@ -122,10 +149,10 @@ function crop(at, rectangle) {
 function count(buffer, predicate) { let count = 0; for (let i = 0; i < buffer.length; i += 3) if (predicate(buffer[i], buffer[i + 1], buffer[i + 2])) count++; return count; }
 const titleBox = '1300:120:300:370';
 const dark = (r, g, b) => Math.max(r, g, b) < 65;
-const before = count(crop(.1, titleBox), dark), during = count(crop(.7, titleBox), dark), after = count(crop(1.9, titleBox), dark);
+const before = count(crop(.1, titleBox), dark), during = count(crop(1.3, titleBox), dark), after = count(crop(1.9, titleBox), dark);
 assert.ok(before > 100 && Math.abs(after - before) < before * .1, `chapter text must be visible from the start: ${before}, ${after}`);
 const yellow = (r, g, b) => r > 180 && g > 160 && b < 120;
-const markerBefore = count(crop(.1, titleBox), yellow), markerDuring = count(crop(.7, titleBox), yellow), markerAfter = count(crop(1.9, titleBox), yellow);
+const markerBefore = count(crop(.1, titleBox), yellow), markerDuring = count(crop(1.3, titleBox), yellow), markerAfter = count(crop(1.9, titleBox), yellow);
 assert.ok(markerAfter > markerDuring && markerDuring > markerBefore, `chapter marker must sweep behind visible text: ${markerBefore}, ${markerDuring}, ${markerAfter}`);
 const champagne = (r, g, b) => r > 140 && r > g && g > b * 1.15 && b > 65;
 const active = count(crop(.35, '1600:260:200:40'), champagne), settled = count(crop(2.3, '1600:260:200:40'), champagne);

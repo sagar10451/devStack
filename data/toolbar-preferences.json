@@ -11,7 +11,6 @@
       "lines",
       "colors",
       "nodes",
-      "sidebar",
       "code",
       "markdown",
       "glow",
@@ -33,7 +32,8 @@
       "pointer",
       "bw",
       "guideheight",
-      "drawhighlightr"
+      "drawhighlightr",
+      "sidebar"
     ]
   }
 }

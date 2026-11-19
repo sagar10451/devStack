@@ -8,13 +8,13 @@ import LessonCanvas from '../src/canvas/LessonCanvas';
 import type { LessonCanvasData } from '../src/canvas/types';
 import { PresentationProvider } from '../src/data/presentationContext';
 
-export function mountLesson(lesson: LessonCanvasData) {
-  const original = Editor.prototype.createShapes;
-  Editor.prototype.createShapes = function (...args: Parameters<Editor['createShapes']>) {
+export function mountLesson(lesson: LessonCanvasData | null) {
+  const original = Editor.prototype.setCurrentPage;
+  Editor.prototype.setCurrentPage = function (...args: Parameters<Editor['setCurrentPage']>) {
     (window as unknown as { __introEditor: Editor }).__introEditor = this;
     return original.apply(this, args);
   };
   const host = document.createElement('div'); document.body.appendChild(host);
   const root = document.getElementById('root'); if (root) root.style.display = 'none';
-  createRoot(host).render(<BrowserRouter><PresentationProvider><LessonCanvas siteId="intro-test" topicSlug="fixture" subtopicSlug="fixture" topicTitle="Fixture" subtopicTitle="The Rise of Nationalism in Europe" watermark="" backPath="/" initialData={lesson} /></PresentationProvider></BrowserRouter>);
+  createRoot(host).render(<React.StrictMode><BrowserRouter><PresentationProvider><LessonCanvas siteId="intro-test" topicSlug="fixture" subtopicSlug="fixture" topicTitle="Fixture" subtopicTitle="The Rise of Nationalism in Europe" watermark="" backPath="/" initialData={lesson} /></PresentationProvider></BrowserRouter></React.StrictMode>);
 }

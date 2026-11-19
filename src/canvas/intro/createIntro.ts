@@ -25,34 +25,44 @@ export function rebaseIntroLabels(labels: SubTopicLabel[], oldPages: string[], p
   }));
 }
 
-export function createIntro(editor: Editor, steps: AnimationStep[], title: string, beforeCreate?: (pageId: string) => void) {
+export function prepareIntroPage(editor: Editor, steps: AnimationStep[], title: string) {
   const pages = editor.getPages();
   const existing = pages.find(page => page.meta.introPage === true);
-  if (existing) { editor.setCurrentPage(existing.id); return { pageId: existing.id, created: false, insertedPage: false, steps }; }
   const first = pages[0];
-  const reuse = !!first && editor.getPageShapeIds(first.id).size === 0 && !steps.some(step => !step.pageId || step.pageId === first.id);
-  const pageId = reuse ? first.id : PageRecordType.createId();
-  const backgroundId = createShapeId(), logoId = createShapeId(), titleId = createShapeId();
-  const logoStep = `intro-logo-${logoId}`, electricStep = `intro-electric-${logoId}`, titleStep = `intro-title-${titleId}`;
-  const introSteps: AnimationStep[] = [
-    { id: logoStep, shapeIds: [logoId], animation: 'none', action: 'enter', duration: 0, label: 'Channel logo', pageId, cameraPosition: { x: 0, y: 0, z: 1 } },
-    { id: electricStep, shapeIds: [logoId], animation: 'none', action: 'none', duration: INTRO_ELECTRIC_SECONDS * 1000, label: 'Channel · Gold sheen', pageId, introEffect: 'electricity' },
-    { id: titleStep, shapeIds: [titleId], animation: 'none', action: 'none', duration: 800, label: 'Chapter · Highlight', pageId, introEffect: 'chapter' },
-  ];
-  beforeCreate?.(pageId);
-  editor.markHistoryStoppingPoint('Create intro');
-  editor.run(() => {
-    if (reuse) editor.updatePage({ id: pageId, name: 'Intro', meta: { ...first.meta, introPage: true } });
-    else editor.createPage({ id: pageId, name: 'Intro', index: getIndexBelow(first?.index), meta: { introPage: true } });
+  const pageId = existing?.id ?? PageRecordType.createId();
+  if (!existing) {
+    editor.createPage({ id: pageId, name: 'Intro', index: getIndexBelow(first.index), meta: { introPage: true } });
+    if (!editor.getPage(pageId)) return null;
+    pages.forEach((page, index) => {
+      if (page.name === `Page ${index + 1}`) editor.renamePage(page.id, `Page ${index + 2}`);
+    });
     editor.setCurrentPage(pageId);
+    const logoId = createShapeId();
+    const titleId = createShapeId();
     editor.createShapes<IntroShape>([
-      { id: backgroundId, type: 'intro-scene', parentId: pageId, x: 0, y: 0, isLocked: true, props: { w: 1600, h: 900, role: 'background', text: '', effectStepId: '' }, meta: { isIntroDecoration: true } },
-      { id: logoId, type: 'intro-scene', parentId: pageId, x: 100, y: 25, isLocked: true, props: { w: 1400, h: 1400 * 195 / 1140, role: 'logo', text: '', effectStepId: electricStep } },
-      { id: titleId, type: 'intro-scene', parentId: pageId, x: 200, y: 295, props: { w: 1200, h: 150, role: 'chapter', text: title || 'Chapter name', effectStepId: titleStep } },
+      { id: createShapeId(), type: 'intro-scene', parentId: pageId, x: 0, y: 0, isLocked: true, props: { w: 1600, h: 900, role: 'background', text: '', effectStepId: '' }, meta: { isIntroDecoration: true } },
+      { id: logoId, type: 'intro-scene', parentId: pageId, x: 100, y: 25, isLocked: true, props: { w: 1400, h: 1400 * 195 / 1140, role: 'logo', text: '', effectStepId: `intro-electric-${logoId}` } },
+      { id: titleId, type: 'intro-scene', parentId: pageId, x: 200, y: 295, props: { w: 1200, h: 150, role: 'chapter', text: title || 'Chapter name', effectStepId: `intro-title-${titleId}` } },
     ]);
-  });
+  } else if (existing.id !== first.id) {
+    editor.updatePage({ id: pageId, index: getIndexBelow(first.index) });
+  }
+  if (editor.getPages().length === 1) editor.createPage({ name: 'Page 2' });
+  if (existing?.id === first.id) return { pageId, created: false, steps };
+
+  const orderedPages = editor.getPages();
+  const pageOrder = new Map(orderedPages.map((page, index) => [page.id as string, index]));
+  const pageNumber = (number: number) => {
+    const index = pageOrder.get(pages[number - 1]?.id);
+    return index === undefined ? number : index + 1;
+  };
   const previous = steps.map(step => ({ ...step, pageId: step.pageId || first.id,
-    ...(step.titlePageRange && typeof step.titlePageRange === 'object' && !reuse ? { titlePageRange: { from: step.titlePageRange.from + 1, to: step.titlePageRange.to + 1 } } : {}),
+    ...(step.titlePageRange && typeof step.titlePageRange === 'object' ? {
+      titlePageRange: { from: pageNumber(step.titlePageRange.from), to: pageNumber(step.titlePageRange.to) },
+    } : {}),
   }));
-  return { pageId, created: true, insertedPage: !reuse, steps: [...introSteps, ...previous] };
+  const introSteps = existing ? [] : introStepsForPage(editor, pageId);
+  const stepOrder = (step: AnimationStep) => pageOrder.get(step.pageId ?? first.id) ?? 0;
+  const orderedSteps = [...introSteps, ...previous].sort((a, b) => stepOrder(a) - stepOrder(b));
+  return { pageId, created: !existing, steps: orderedSteps };
 }

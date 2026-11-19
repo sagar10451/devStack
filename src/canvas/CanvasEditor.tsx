@@ -16,7 +16,6 @@ interface CanvasEditorProps {
   snapshot: unknown | null;
   onEditorReady: (editor: Editor) => void;
   onDocumentChange: () => void;
-  onSeedCanvas?: (editor: Editor) => void;
   hideUi?: boolean;
   onLoadError?: (error: Error) => void;
   introPlayback?: IntroPlayback;
@@ -26,7 +25,6 @@ export default memo(function CanvasEditor({
   snapshot,
   onEditorReady,
   onDocumentChange,
-  onSeedCanvas,
   hideUi = false,
   onLoadError,
   introPlayback = INTRO_EDITING,
@@ -34,28 +32,23 @@ export default memo(function CanvasEditor({
   const editorRef = useRef<Editor | null>(null);
 
   const handleMount = useCallback((editor: Editor) => {
-    editorRef.current = editor;
-
-    // Load existing snapshot if provided
-    if (snapshot) {
-      try {
-        loadSnapshot(editor.store, snapshot as Parameters<typeof loadSnapshot>[1]);
-      } catch (e) {
-        if (onLoadError) { onLoadError(e as Error); return; }
-        console.warn('Failed to load snapshot:', e);
+    if (editorRef.current !== editor) {
+      // React can rerun the mount effect with the same editor in development.
+      if (snapshot) {
+        try {
+          loadSnapshot(editor.store, snapshot as Parameters<typeof loadSnapshot>[1]);
+        } catch (e) {
+          if (onLoadError) { onLoadError(e as Error); return; }
+          console.warn('Failed to load snapshot:', e);
+        }
       }
-    }
-
-    onEditorReady(editor);
-
-    // Seed canvas if empty and seed function provided
-    if (onSeedCanvas && editor.getCurrentPageShapeIds().size === 0) {
-      onSeedCanvas(editor);
+      editorRef.current = editor;
+      onEditorReady(editor);
     }
 
     // Lightweight change listener — just marks dirty, no serialization
     return editor.store.listen(onDocumentChange, { scope: 'document' });
-  }, [snapshot, onEditorReady, onDocumentChange, onSeedCanvas, onLoadError]);
+  }, [snapshot, onEditorReady, onDocumentChange, onLoadError]);
 
   return (
     <div className="w-full h-full">

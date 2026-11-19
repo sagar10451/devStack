@@ -18,13 +18,13 @@ Run geometry and camera normalization checks with `npm run test:scene` (Node 22+
 
 ## Channel intro
 
-Unlock the canvas and click **⚡ Intro**. This creates a dedicated first page / Guide 1 with fixed **Doubt का THE END!** branding, a champagne-gold light reveal step, and an editable chapter card. Existing pages and their content remain in place after it. An empty first page is reused. Clicking Intro again opens the existing intro without resetting its text or audio timing.
+Lessons open with **Intro** as Page 1. Guide 1 contains the **Doubt का THE END!** branding, a champagne-gold light reveal, and an editable chapter card. Unlock the canvas to start working on Page 2. Use the Pages panel to edit the intro or move between pages. If you reorder pages, reopening the lesson puts the intro first again. An older lesson without an intro gets one before its existing pages, which keep their guide positions.
 
 Double-click the chapter card to edit its text; the title fits and wraps inside the card. Add PNG images in the empty lower area normally: each gets one entrance step. **Channel logo**, **Channel electricity**, **Chapter · Free S**, and PNG entries appear in both the page timeline and Audio Sync. The logo is preloaded; a gold-white sheen travels across the lettering for 2.2 seconds, followed by a small finishing glint; the chapter reveals with the 0.8-second white-gold Free S sweep. Set the Audio Sync durations/start offsets to match the welcome and chapter announcement. Manual arrows, Quick Play and MP4 export use the same effects. Play restarts audio and visuals from the beginning after a manual preview.
 
 The fixed source artwork is in `public/intro/channel-banner.png`; `src/canvas/intro/logoWiring.json` contains the lettering contours used to mask the light reveal. Both are included with the project. The intro does not depend on the original Downloads file.
 
-Run `npm run test:intro` with the local editor running to check intro insertion, repeat clicks, undo/redo, title edits, PNG registration, original page associations, manual playback, Quick Play, and a validated MP4 with pixel checks for electricity, progressive title reveal and PNG visibility. All editor saves are intercepted and fixtures are temporary; saved user lessons are not modified.
+Run `npm run test:intro` with the local editor running to check automatic setup, Page 2 editing, reopening, title edits, PNG registration, original page associations, manual playback, Quick Play, and MP4 rendering. The tests intercept editor saves and use temporary fixtures.
 
 ## Toolbar preferences
 

@@ -1,4 +1,4 @@
-import { createIntro, introStepsForPage, rebaseIntroLabels } from './intro/createIntro';
+import { prepareIntroPage, introStepsForPage, rebaseIntroLabels } from './intro/createIntro';
 import { useIntroPlayback } from './intro/useIntroPlayback';
 import { useToolbarPreferences } from './useToolbarPreferences';
 import { isShapeVisibleAtStep } from './stepVisibility';
@@ -70,7 +70,6 @@ export const TOOLBAR_TOOLS = [
   { id: 'bgmusic', label: 'Background music' },
   { id: 'bgmusicloop', label: 'Background music loop' },
   { id: 'bgmusicvolume', label: 'Background music volume' },
-  { id: 'intro', label: 'Intro' },
   { id: 'save', label: 'Save' },
   { id: 'exportjson', label: 'Export JSON' },
   { id: 'exportpng', label: 'Export PNG' },
@@ -103,6 +102,7 @@ export const TOOLBAR_TOOLS = [
   { id: 'topic', label: 'Topic' },
   { id: 'subtitle', label: 'Subtopic' },
   { id: 'public', label: 'Public' },
+  { id: 'maintimeline', label: 'Main Timeline' },
   { id: 'audiosync', label: 'Audio Sync' },
   { id: 'lasersync', label: 'Laser Sync' },
   { id: 'drawhighlight', label: 'Draw Highlight' },
@@ -127,6 +127,9 @@ import type { PublicCanvasData } from './types';
  *  Tldraw IDs contain ':' (e.g. 'shape:xxx'). RF IDs don't. */
 const isRfId = (id: string) => !id.includes(':');
 const isTldrawId = (id: string) => id.includes(':');
+// Backdrop filters must sit below timeline widgets so they only sample the canvas.
+const PAINT_MASK_LAYER = 25;
+const TIMELINE_LAYER = 35;
 
 /**
  * DropZone — only appears during drag operations from the node catalog.
@@ -288,8 +291,6 @@ export default function LessonCanvas({
   }, [editor, sceneLayout, stageScale, showPublicCanvas]);
   const [snapshot] = useState<unknown>(initialData?.snapshot || null);
   const [animationSteps, setAnimationSteps] = useState<AnimationStep[]>(initialData?.animationSteps || []);
-  const creatingIntroRef = useRef(false);
-  const explicitIntroPagesRef = useRef(new Set<string>());
   const [swipeElapsed, setSwipeElapsed] = useState<Record<string, number>>({});
   const swipeStartsRef = useRef<Record<string, number>>({});
   const previousSwipeStepRef = useRef(-1);
@@ -299,7 +300,8 @@ export default function LessonCanvas({
   const sidebarTitleRef = useRef(sidebarTitle);
   sidebarTitleRef.current = sidebarTitle;
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
-  const [timelineFullyCollapsed, setTimelineFullyCollapsed] = useState(false); // true = show Pages, false = show Sub-topics
+  const [showPages, setShowPages] = useState(false);
+  const [mainTimeline, setMainTimeline] = useState<'hidden' | 'open' | 'collapsed'>('hidden');
   const [shapeAnimations, setShapeAnimations] = useState<Record<string, ShapeAnimationConfig>>(initialData?.shapeAnimations || {});
   const [currentStep, setCurrentStep] = useState(-1);
   const currentStepRef = useRef(currentStep);
@@ -352,6 +354,9 @@ export default function LessonCanvas({
 
   // ─── Laser Sync state ──────────────────────────────────────────────────
   const [showLaserTimeline, setShowLaserTimeline] = useState(false);
+  const syncTimelineOpen = showGlobalTimeline || showLaserTimeline;
+  const mainTimelineOpen = mainTimeline === 'open' && !syncTimelineOpen;
+  const timelinePanelOpen = mainTimelineOpen || syncTimelineOpen;
   const [laserStrokes, setLaserStrokes] = useState<Record<string, import('./types').LaserStroke[]>>(initialData?.laserStrokes || {});
   const laserStrokesRef = useRef(laserStrokes);
   laserStrokesRef.current = laserStrokes;
@@ -462,6 +467,8 @@ export default function LessonCanvas({
   const maskDrawingRef = useRef(false);
   maskDrawingRef.current = maskDrawing;
   const [freehandMaskDrawing, setFreehandMaskDrawing] = useState<false | 'fade' | 'swipe'>(false);
+  const paintFreeSwipeActive = !isLocked && canvasMode === 'reveal' && freehandMaskDrawing === 'swipe';
+  const timelineTemporarilyHidden = paintFreeSwipeActive || (canvasMode === 'reveal' && highlightDrawing);
   const freehandMaskDrawingRef = useRef<false | 'fade' | 'swipe'>(false);
   freehandMaskDrawingRef.current = freehandMaskDrawing;
   const [pointerArrows, setPointerArrows] = useState<PointerArrow[]>(initialData?.pointerArrows || []);
@@ -852,6 +859,31 @@ export default function LessonCanvas({
 
   // ─── tldraw callbacks ────────────────────────────────────────────────────
   const handleEditorReady = useCallback((ed: Editor) => {
+    const originalPages = ed.getPages().map(page => page.id as string);
+    const originalSteps = animationStepsRef.current;
+    ed.run(() => {
+      if (!initialData && topicSlug === 'java' && subtopicSlug === 'oop-concepts') {
+        animationStepsRef.current = createSampleOOPLesson(ed);
+      }
+      const result = prepareIntroPage(ed, animationStepsRef.current, subtopicTitle);
+      if (result) {
+        const contentPage = ed.getPages()[1];
+        if (result.created) {
+          setGuideBordersMap(previous => ({ ...previous, [result.pageId]: [{ x: 0, y: 0 }] }));
+          setGuideCountMap(previous => ({ ...previous, [result.pageId]: 1 }));
+        }
+        if (result.steps !== originalSteps) {
+          animationStepsRef.current = result.steps;
+          setAnimationSteps(result.steps);
+          const pageIds = ed.getPages().map(page => page.id as string);
+          setSubTopicLabels(labels => rebaseIntroLabels(labels, originalPages, pageIds, originalSteps, result.steps));
+        }
+        editingPageIdRef.current = contentPage?.id ?? null;
+        ed.setCurrentPage(result.pageId);
+      }
+    }, { history: 'ignore' });
+    const firstPage = ed.getPages()[0];
+    const hasIntro = firstPage.meta.introPage === true;
     setEditor(ed);
     editorRef.current = ed;
     // Inject blanket hide-all style to prevent flash of unstyled shapes
@@ -861,7 +893,10 @@ export default function LessonCanvas({
     document.head.appendChild(blanketStyle);
     setTimeout(() => {
       // Restore saved camera position
-      if (initialData?.camera) {
+      if (hasIntro) {
+        const origin = getGuideBordersForPage(firstPage.id)[0];
+        setSceneCamera(ed, { x: -origin.x, y: -origin.y, z: 1 }, { force: true });
+      } else if (initialData?.camera) {
         setSceneCamera(ed, initialData.camera);
       } else if (sceneLayoutRef.current) {
         const origin = getActiveGuideForPage(ed.getCurrentPageId() as string);
@@ -927,7 +962,7 @@ export default function LessonCanvas({
       if (anyBroken) setTimeout(() => recoverImages(attempt + 1), 1000);
     };
     setTimeout(() => recoverImages(0), 2000);
-  }, [initialData]);
+  }, [initialData, topicSlug, subtopicSlug, subtopicTitle]);
 
   // Re-apply animation state for RF elements after they mount (initial page load)
   // Track tldraw camera for RF viewport sync + auto-snap guide 1 on page switch
@@ -2217,9 +2252,7 @@ export default function LessonCanvas({
       const added = intro.filter(page => !previousPages.some(old => old.id === page.id));
       const before = previousPages;
       previousPages = pages;
-      const explicit = added.some(page => explicitIntroPagesRef.current.has(page.id));
-      for (const page of added) explicitIntroPagesRef.current.delete(page.id);
-      if (explicit || creatingIntroRef.current || !removed.length && !added.length) return;
+      if (!removed.length && !added.length) return;
       const oldSteps = animationStepsRef.current;
       const restored = added.flatMap(page => introStepsForPage(editor, page.id));
       const ids = new Set(restored.map(step => step.id));
@@ -5034,16 +5067,6 @@ export default function LessonCanvas({
     input.click();
   }, [editor]);
 
-  const handleSeedCanvas = useCallback((ed: Editor) => {
-    if (topicSlug === 'java' && subtopicSlug === 'oop-concepts') {
-      const steps = createSampleOOPLesson(ed);
-      if (steps.length > 0) {
-        setAnimationSteps(steps);
-        setTimeout(() => applyAnimationState(ed, steps, 0), 50);
-      }
-    }
-  }, [topicSlug, subtopicSlug, applyAnimationState]);
-
   const getIntroAudioStarts = useCallback(() => {
     const entries = computeTimedEntries({ steps: animationSteps, pageIds: editor?.getPages().map(page => page.id as string) || [], durations: globalAudioDurations,
       pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes });
@@ -5055,32 +5078,24 @@ export default function LessonCanvas({
     return times;
   }, [editor, animationSteps, globalAudioDurations, pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes, roughMode]);
   const introPlayback = useIntroPlayback({ locked: isLocked, steps: animationSteps, currentStep, audioPlaying: globalAudioPlaying, audioRef: globalAudioRef, getAudioStarts: getIntroAudioStarts });
-  const handleIntro = () => {
-    if (!editor || isLocked) return;
-    const oldPages = editor.getPages().map(page => page.id as string);
-    const oldSteps = animationStepsRef.current;
-    creatingIntroRef.current = true;
-    let result: ReturnType<typeof createIntro>;
-    try { result = createIntro(editor, animationStepsRef.current, subtopicTitle, id => explicitIntroPagesRef.current.add(id)); }
-    finally { creatingIntroRef.current = false; }
-    setSceneLayout(true);
-    setCanvasMode('reveal');
-    setActiveGuideMap(previous => ({ ...previous, [result.pageId]: 0 }));
-    setGuideBordersMap(previous => ({ ...previous, [result.pageId]: [{ x: 0, y: 0 }] }));
-    setGuideCountMap(previous => ({ ...previous, [result.pageId]: 1 }));
-    if (result.created) {
-      animationStepsRef.current = result.steps;
-      setAnimationSteps(result.steps);
-      setSubTopicLabels(previous => rebaseIntroLabels(previous, oldPages, editor.getPages().map(page => page.id), oldSteps, result.steps));
-      knownPageIdsRef.current.add(result.pageId);
-      recentlyDuplicatedPagesRef.current.delete(result.pageId);
-      knownShapeIdsRef.current = new Set(editor.getCurrentPageShapes().map(shape => shape.id));
-      markDirty();
-    }
-    setShowGlobalTimeline(true);
-    setShowLaserTimeline(false);
-    setSceneCamera(editor, { x: 0, y: 0, z: 1 }, { force: true });
-  };
+  const pagesInOverlay = sceneLayout || !showSidebar;
+  const pagesPanel = (
+    <PagePanel
+      editor={editor}
+      isLocked={isLocked}
+      onShowTopics={pagesInOverlay ? undefined : () => setSidebarCollapsed(false)}
+      excludedPages={excludedPages}
+      onToggleExclude={pageId => {
+        setExcludedPages(previous => {
+          const next = new Set(previous);
+          if (next.has(pageId)) next.delete(pageId);
+          else next.add(pageId);
+          return next;
+        });
+        markDirty();
+      }}
+    />
+  );
 
   return (
     <div className={`w-full ${isPresenting ? 'h-screen' : 'h-[calc(100vh-78px)]'} flex flex-col overflow-hidden ${bwMode ? 'bw-theme' : ''}`}
@@ -5264,7 +5279,6 @@ export default function LessonCanvas({
           {/* Save + auto-save indicator */}
           {!isLocked && (
             <>
-            <button data-tool="intro" onClick={handleIntro} disabled={!editor || showPublicCanvas} title="Create or open Page 1 / Guide 1 intro" className="px-3 py-1.5 rounded-lg text-xs font-semibold text-violet-200 border border-violet-400/40 bg-violet-500/10 disabled:opacity-40 flex-shrink-0">⚡ Intro</button>
             <button data-tool="save" onClick={handleSave} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all flex-shrink-0 ${isSaved ? 'bg-[#101214] text-blue-400/60 border border-blue-500/10' : 'bg-blue-500/15 text-blue-300 border border-blue-500/30 hover:border-blue-400/50 hover:shadow-[0_0_8px_rgba(59,130,246,0.2)]'}`}>
               <Save className="w-3.5 h-3.5" />{isSaved ? 'Saved' : 'Save'}
             </button>
@@ -5754,9 +5768,24 @@ export default function LessonCanvas({
               Public
             </button>
           )}
-          {/* Global Audio Timeline + Laser Sync toggles — mode-specific */}
+          {/* Timeline toggles */}
           {!isPresenting && !isLocked && (
             <>
+            {!showPublicCanvas && (
+              <button
+                type="button"
+                data-tool="maintimeline"
+                aria-pressed={mainTimelineOpen}
+                onClick={() => {
+                  setMainTimeline(mainTimelineOpen ? 'hidden' : 'open');
+                  setShowGlobalTimeline(false);
+                  setShowLaserTimeline(false);
+                }}
+                className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition-all flex-shrink-0 ${mainTimelineOpen ? 'bg-blue-500/20 text-blue-200 border border-blue-400/50' : 'bg-[#101214] text-blue-300 border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_8px_rgba(59,130,246,0.15)]'}`}
+              >
+                Main Timeline
+              </button>
+            )}
             {/* Audio Sync — main mode only */}
             {!roughMode && (
             <button data-tool="audiosync" onClick={() => { setShowGlobalTimeline(v => !v); setShowLaserTimeline(false); }} className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition-all flex-shrink-0 ${showGlobalTimeline ? 'bg-orange-500/15 text-orange-300 border border-orange-500/30 shadow-[0_0_10px_rgba(249,115,22,0.2)]' : 'bg-[#101214] text-blue-300 border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_8px_rgba(59,130,246,0.15)]'}`}>
@@ -5783,11 +5812,9 @@ export default function LessonCanvas({
                   setMaskDrawing(false);
                   editor.selectNone();
                   editor.updateInstanceState({ isReadonly: true });
-                  setTimelineFullyCollapsed(true); // hide timeline in highlight mode
                 }
                 if (wasDrawing && editor) {
                   editor.updateInstanceState({ isReadonly: false });
-                  setTimelineFullyCollapsed(false); // restore timeline
                 }
                 if (wasDrawing) {
                   markDirty();
@@ -5808,7 +5835,6 @@ export default function LessonCanvas({
                   setCloudHighlightMode(false);
                   setEditingHighlightId(null);
                   if (editor) editor.updateInstanceState({ isReadonly: false });
-                  setTimelineFullyCollapsed(false); // restore timeline
                   markDirty();
                 } else {
                   // Turn on cloud mode
@@ -5820,7 +5846,6 @@ export default function LessonCanvas({
                     editor.selectNone();
                     editor.updateInstanceState({ isReadonly: true });
                   }
-                  setTimelineFullyCollapsed(true); // hide timeline in highlight mode
                 }
               }}
               className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${highlightDrawing && cloudHighlightMode ? 'bg-pink-500/15 text-pink-300 border border-pink-500/30 shadow-[0_0_10px_rgba(236,72,153,0.2)]' : 'bg-[#101214] text-blue-300 border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_8px_rgba(59,130,246,0.15)]'}`}
@@ -5899,7 +5924,7 @@ export default function LessonCanvas({
             <button
               onClick={() => {
                 const wasDrawing = freehandMaskDrawing;
-                setFreehandMaskDrawing(v => v === 'swipe' ? false : 'swipe' as any);
+                setFreehandMaskDrawing(v => v === 'swipe' ? false : 'swipe');
                 setEditingHighlightId(null);
                 if (!wasDrawing) {
                   setHighlightDrawing(false);
@@ -5912,7 +5937,8 @@ export default function LessonCanvas({
                   markDirty();
                 }
               }}
-              className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition-all flex-shrink-0 ${freehandMaskDrawing === 'swipe' ? 'bg-slate-500/15 text-slate-300 border border-slate-500/30 shadow-[0_0_10px_rgba(148,163,184,0.2)]' : 'bg-[#101214] text-blue-300 border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_8px_rgba(59,130,246,0.15)]'}`}
+              aria-pressed={paintFreeSwipeActive}
+              className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition-all flex-shrink-0 ${paintFreeSwipeActive ? 'bg-blue-600 text-white border border-blue-400 shadow-[0_0_10px_rgba(59,130,246,0.45)]' : 'bg-[#101214] text-blue-300 border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_8px_rgba(59,130,246,0.15)]'}`}
               data-tool="paintbwfrees" title="Freehand Paint B&W — draw freehand shape, swipe reveal during playback"
             >
               ✏️ Paint B&W Free S
@@ -6112,6 +6138,17 @@ export default function LessonCanvas({
             ))}
           </select>
         )}
+        {!isLocked && !showPublicCanvas && pagesInOverlay && (
+          <button
+            type="button"
+            aria-expanded={showPages}
+            aria-controls="lesson-pages"
+            onClick={() => setShowPages(open => !open)}
+            className="ml-2 flex shrink-0 items-center gap-1 rounded-lg border border-cyan-500/40 bg-[#101214] px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/15"
+          >
+            <FileText className="h-3.5 w-3.5" />Pages
+          </button>
+        )}
         {/* Lock/Unlock — fixed, always visible, not inside scrollable area */}
         {!hideLockButton && !isPresenting && !showPublicCanvas && (
           <button onClick={toggleLock} className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-all flex-shrink-0 outline-none focus:outline-none ml-2 ${isLocked ? 'bg-[#101214] text-blue-300 border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_8px_rgba(59,130,246,0.15)]' : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:border-emerald-400/50 hover:shadow-[0_0_8px_rgba(16,185,129,0.2)]'}`}>
@@ -6151,6 +6188,11 @@ export default function LessonCanvas({
 
       {/* ─── Canvas + Sidebar ─────────────────────────────────────── */}
       <div ref={stageHostRef} className="flex-1 relative min-h-0 overflow-hidden" style={{ background: '#08090B', overflow: 'clip' }}>
+      {!isLocked && !isPresenting && pagesInOverlay && showPages && (
+        <aside id="lesson-pages" aria-label="Lesson pages" className="absolute right-2 top-2 bottom-2 z-50 w-56 overflow-hidden rounded-lg border border-cyan-500/30 bg-[#0B0D0F] shadow-xl">
+          {pagesPanel}
+        </aside>
+      )}
       <div
         data-scene-scale={sceneLayout ? stageScale : undefined}
         data-testid={sceneLayout ? 'lesson-scene' : undefined}
@@ -6345,13 +6387,12 @@ export default function LessonCanvas({
           }}>
             <div id="canvas-export-area" className="absolute inset-0" onClick={() => { setEditingHighlightId(null); setEditingArrowId(null); setHighlightedStepId(null); }}>
           {/* tldraw canvas — always visible */}
-          <div className={`w-full h-full ${isLocked ? 'canvas-locked' : ''} ${!isLocked && !showAnimBar ? 'hide-style-panel' : ''} ${showGlobalTimeline ? 'hide-tldraw-toolbar' : ''} ${canvasReady ? 'opacity-100' : 'opacity-0'} transition-opacity duration-150`} style={(highlightDrawing || maskDrawing || freehandMaskDrawing) ? { pointerEvents: 'none', willChange: 'auto' } : undefined}>
+          <div className={`w-full h-full ${isLocked ? 'canvas-locked' : ''} ${!isLocked && !showAnimBar ? 'hide-style-panel' : ''} ${showGlobalTimeline ? 'hide-tldraw-toolbar' : ''} ${mainTimelineOpen && !timelineTemporarilyHidden ? 'hide-canvas-editing-toolbar' : ''} ${paintFreeSwipeActive ? 'hide-canvas-zoom' : ''} ${canvasReady ? 'opacity-100' : 'opacity-0'} transition-opacity duration-150`} style={(highlightDrawing || maskDrawing || freehandMaskDrawing) ? { pointerEvents: 'none', willChange: 'auto' } : undefined}>
             <CanvasEditor
               snapshot={snapshot}
               introPlayback={introPlayback}
               onEditorReady={handleEditorReady}
               onDocumentChange={markDirty}
-              onSeedCanvas={handleSeedCanvas}
               hideUi={isLocked}
             />
           </div>
@@ -6545,7 +6586,7 @@ export default function LessonCanvas({
                           path={region.path!} elapsed={isLocked ? swipeTime : -1} regionId={region.id} imageShapeId={region.imageShapeId}
                           frostScale={sceneLayout ? stageScale : 1} className={isRegionHighlighted ? 'region-highlighted' : undefined}
                           left={(imgBounds.x + cam.x) * cam.z} top={(imgBounds.y + cam.y) * cam.z}
-                          width={imgBounds.w * cam.z} height={imgBounds.h * cam.z} zIndex={99990}
+                          width={imgBounds.w * cam.z} height={imgBounds.h * cam.z} zIndex={PAINT_MASK_LAYER}
                         />
                       ) : (
                       region.shape === 'cloud' && !isMask && !hasFreehandPath ? (
@@ -6582,7 +6623,7 @@ export default function LessonCanvas({
                           WebkitBackdropFilter: isMask && showRegion ? 'grayscale(1)' : undefined,
                           clipPath: polygonClip,
                           borderRadius: 0,
-                          zIndex: 99990,
+                          zIndex: isMask ? PAINT_MASK_LAYER : 99990,
                           display: isLocked && !showRegion ? (isMask ? 'none' : undefined) : undefined,
                           opacity: isLocked && !showRegion && !isMask ? 0 : 1,
                         } : {
@@ -6591,7 +6632,7 @@ export default function LessonCanvas({
                           backdropFilter: isMask && showRegion ? 'grayscale(1)' : undefined,
                           WebkitBackdropFilter: isMask && showRegion ? 'grayscale(1)' : undefined,
                           borderRadius: 6,
-                          zIndex: 99990,
+                          zIndex: isMask ? PAINT_MASK_LAYER : 99990,
                           mixBlendMode: isMask ? undefined : 'multiply',
                           display: isLocked && !showRegion ? (isMask ? 'none' : undefined) : undefined,
                           opacity: isLocked && !showRegion && !isMask ? 0 : 1,
@@ -6607,10 +6648,10 @@ export default function LessonCanvas({
                           width: imgBounds.w * cam.z,
                           height: imgBounds.h * cam.z,
                           clipPath: `polygon(${region.path!.map(p => `${p.x * 100}% ${p.y * 100}%`).join(', ')})`,
-                          borderRadius: 0, zIndex: 99992, background: 'white',
+                          borderRadius: 0, zIndex: PAINT_MASK_LAYER + 1, background: 'white',
                         } : {
                           left: screenX, top: screenY, width: screenW, height: screenH,
-                          borderRadius: 6, zIndex: 99992, background: 'white',
+                          borderRadius: 6, zIndex: PAINT_MASK_LAYER + 1, background: 'white',
                         }} />
                       )}
                       {editingHighlightId === region.id && !isLocked && highlightDrawing && (
@@ -6851,8 +6892,8 @@ export default function LessonCanvas({
           })()}
 
           {/* Timeline pill — when fully collapsed, draggable anywhere on canvas */}
-          {!isLocked && timelineFullyCollapsed && (
-            <DraggableWidget defaultPosition={{ x: 16, y: 60 }} zIndex={35}>
+          {!isLocked && mainTimeline === 'collapsed' && !syncTimelineOpen && (
+            <DraggableWidget defaultPosition={{ x: 16, y: 60 }} zIndex={TIMELINE_LAYER} className={timelineTemporarilyHidden ? 'hidden' : undefined}>
               <div
                 data-drag-handle
                 className="flex items-center gap-1.5 px-3 py-2 bg-[#08090B] border border-[#191C20] rounded-lg text-[10px] text-slate-400 hover:text-blue-300 hover:border-blue-500/30 hover:shadow-[0_0_8px_rgba(59,130,246,0.1)] transition-all shadow-lg cursor-grab active:cursor-grabbing"
@@ -6861,7 +6902,7 @@ export default function LessonCanvas({
                 onMouseUp={(e) => {
                   const dx = Math.abs(e.clientX - ((e.currentTarget as any)._dragStartX || 0));
                   const dy = Math.abs(e.clientY - ((e.currentTarget as any)._dragStartY || 0));
-                  if (dx < 5 && dy < 5) setTimelineFullyCollapsed(false); // only expand on clean click, not drag
+                  if (dx < 5 && dy < 5) setMainTimeline('open'); // only expand on clean click, not drag
                 }}
               >
                 <span className="text-slate-500 uppercase tracking-wider font-bold text-[9px]">Timeline</span>
@@ -6997,7 +7038,7 @@ export default function LessonCanvas({
                 }}
               >
                 {/* Label */}
-                {sceneLayout ? (
+                {!paintFreeSwipeActive && (sceneLayout ? (
                   <button
                     type="button"
                     onClick={event => { event.stopPropagation(); selectSceneGuide(idx); }}
@@ -7010,7 +7051,7 @@ export default function LessonCanvas({
                   </button>
                 ) : (
                   <div className="absolute -top-4 left-1 pointer-events-none" style={{ fontSize: 9, color: borderColor, fontWeight: 600 }}>#{idx + 1}</div>
-                )}
+                ))}
                 {/* Top border - draggable */}
                 <div className="absolute top-0 left-0 right-0 h-[6px] cursor-grab active:cursor-grabbing" style={{ borderTop: `2px solid ${borderColor}`, boxShadow: '0 0 8px rgba(34, 211, 238, 0.3)', pointerEvents: 'auto' }}
                   onMouseDown={(e) => startGuideDrag(e, idx)}
@@ -7083,8 +7124,8 @@ export default function LessonCanvas({
           })()}
         </div>
 
-        {!isLocked && !timelineFullyCollapsed && (
-          <DraggableWidget defaultPosition={{ x: 0, y: 0 }} zIndex={35} anchorBottom>
+        {!isLocked && (
+          <DraggableWidget defaultPosition={{ x: 0, y: 0 }} zIndex={TIMELINE_LAYER} anchorBottom className={timelineTemporarilyHidden || !timelinePanelOpen ? 'hidden' : undefined}>
             <div className="overflow-hidden shadow-2xl border border-[#191C20]" style={{ width: sceneLayout ? SCENE.width * stageScale : showSidebar ? '85vw' : '100vw' }}>
               {showLaserTimeline ? (
                 <LaserSyncTimeline
@@ -7143,7 +7184,7 @@ export default function LessonCanvas({
                   pageTopicModes={pageTopicModes}
                   pageSubtitleModes={pageSubtitleModes}
                 />
-              ) : (
+              ) : mainTimelineOpen ? (
                 <TimelineBar
                   steps={animationSteps}
                   onStepsChange={handleStepsChange}
@@ -7155,8 +7196,7 @@ export default function LessonCanvas({
                   highlightedStepId={highlightedStepId}
                   onStepHighlight={setHighlightedStepId}
                   onRegionsRepoint={handleRegionsRepoint}
-                  fullyCollapsed={timelineFullyCollapsed}
-                  onFullyCollapsedChange={setTimelineFullyCollapsed}
+                  onFullyCollapsedChange={collapsed => setMainTimeline(collapsed ? 'collapsed' : 'open')}
                   roughMode={roughMode}
                   helperShapeIds={helperShapeIds}
                   onHelperToggle={(shapeId) => {
@@ -7179,7 +7219,7 @@ export default function LessonCanvas({
                     if (audio) audio.pause();
                   }}
                 />
-              )}
+              ) : null}
             </div>
           </DraggableWidget>
         )}
@@ -7211,21 +7251,7 @@ export default function LessonCanvas({
               />
             ) : sidebarCollapsed ? (
               // Unlocked + collapsed: show Pages panel
-              <PagePanel
-                editor={editor}
-                isLocked={isLocked}
-                onShowTopics={() => setSidebarCollapsed(false)}
-                excludedPages={excludedPages}
-                onToggleExclude={(pageId) => {
-                  setExcludedPages(prev => {
-                    const next = new Set(prev);
-                    if (next.has(pageId)) next.delete(pageId);
-                    else next.add(pageId);
-                    return next;
-                  });
-                  markDirty();
-                }}
-              />
+              pagesPanel
             ) : (
               // Unlocked + expanded: show Sub-topics
               <SubTopicTracker
