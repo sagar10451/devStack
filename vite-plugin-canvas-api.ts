@@ -8,15 +8,26 @@
  */
 
 import type { Plugin } from 'vite';
-import { writeFileSync, mkdirSync, existsSync, readFileSync, unlinkSync, rmSync } from 'fs';
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'path';
 import { execSync } from 'child_process';
 import { toolbarPreferencesMiddleware } from './server/toolbarPreferences.ts';
+import { readCanvasSnapshot, saveCanvasSnapshot } from './server/canvasSnapshots.ts';
+import { CANVAS_REVISION_HEADER } from './src/canvas/canvasSnapshot.ts';
 
 export function canvasApiPlugin(): Plugin {
   return {
     name: 'canvas-api',
     configureServer(server) {
+      // Finish saves and resets in request order. Readers see the old snapshot
+      // or the new one because a completed write is published with rename.
+      let canvasWriteQueue = Promise.resolve();
+      const queueCanvasWrite = <T,>(operation: () => Promise<T>) => {
+        const result = canvasWriteQueue.then(operation);
+        canvasWriteQueue = result.then(() => {}, () => {});
+        return result;
+      };
       server.middlewares.use('/__toolbar-preferences', toolbarPreferencesMiddleware(join(process.cwd(), 'data', 'toolbar-preferences.json')));
       // ─── Guide presets (global, shared across canvases) ───────────────
       const presetsPath = join(process.cwd(), 'data', 'guide-presets.json');
@@ -167,17 +178,24 @@ export function canvasApiPlugin(): Plugin {
       server.middlewares.use('/__save-canvas', (req, res) => {
         if (req.method !== 'POST') { res.statusCode = 405; res.end('Method not allowed'); return; }
         let body = '';
-        req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
-        req.on('end', () => {
+        req.setEncoding('utf8');
+        req.on('data', (chunk: string) => { body += chunk; });
+        req.on('end', async () => {
           try {
-            const { siteId, topicSlug, subtopicSlug, data } = JSON.parse(body);
+            const { siteId, topicSlug, subtopicSlug, data, expectedRevision } = JSON.parse(body);
             const dir = join(process.cwd(), 'data', 'canvases', siteId, topicSlug);
-            if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
             const filePath = join(dir, `${subtopicSlug}.json`);
-            writeFileSync(filePath, JSON.stringify(data), 'utf-8');
-            console.log(`[canvas-api] Saved canvas: ${filePath} (${Math.round(body.length / 1024)}KB)`);
+            const revision = await queueCanvasWrite(() => saveCanvasSnapshot(filePath, data, expectedRevision));
             res.setHeader('Content-Type', 'application/json');
             res.setHeader('Access-Control-Allow-Origin', '*');
+            if (!revision) {
+              console.warn(`[canvas-api] Rejected stale canvas save: ${filePath}`);
+              res.statusCode = 409;
+              res.end(JSON.stringify({ success: false, error: 'The saved canvas has changed. Reopen the latest copy before saving.' }));
+              return;
+            }
+            console.log(`[canvas-api] Saved canvas: ${filePath} (${Math.round(body.length / 1024)}KB)`);
+            res.setHeader(CANVAS_REVISION_HEADER, revision);
             res.end(JSON.stringify({ success: true }));
           } catch (err: any) {
             console.error(`[canvas-api] Save error:`, err.message);
@@ -189,7 +207,7 @@ export function canvasApiPlugin(): Plugin {
       });
 
       // GET /__load-canvas?siteId=...&topicSlug=...&subtopicSlug=...
-      server.middlewares.use('/__load-canvas', (req, res) => {
+      server.middlewares.use('/__load-canvas', async (req, res) => {
         if (req.method !== 'GET') { res.statusCode = 405; res.end('Method not allowed'); return; }
         try {
           const url = new URL(req.url || '', 'http://localhost');
@@ -197,16 +215,12 @@ export function canvasApiPlugin(): Plugin {
           const topicSlug = url.searchParams.get('topicSlug') || '';
           const subtopicSlug = url.searchParams.get('subtopicSlug') || '';
           const filePath = join(process.cwd(), 'data', 'canvases', siteId, topicSlug, `${subtopicSlug}.json`);
-          if (existsSync(filePath)) {
-            const content = readFileSync(filePath, 'utf-8');
-            res.setHeader('Content-Type', 'application/json');
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            res.end(content);
-          } else {
-            res.setHeader('Content-Type', 'application/json');
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            res.end(JSON.stringify(null));
-          }
+          const snapshot = await readCanvasSnapshot(filePath);
+          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('Cache-Control', 'no-store');
+          if (snapshot) res.setHeader(CANVAS_REVISION_HEADER, snapshot.revision);
+          res.end(snapshot?.contents ?? 'null');
         } catch (err: any) {
           res.statusCode = 500;
           res.setHeader('Access-Control-Allow-Origin', '*');
@@ -219,18 +233,17 @@ export function canvasApiPlugin(): Plugin {
         if (req.method !== 'DELETE') { res.statusCode = 405; res.end('Method not allowed'); return; }
         let body = '';
         req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
-        req.on('end', () => {
+        req.on('end', async () => {
           try {
             const { siteId, topicSlug, subtopicSlug } = JSON.parse(body);
             const filePath = join(process.cwd(), 'data', 'canvases', siteId, topicSlug, `${subtopicSlug}.json`);
-            if (existsSync(filePath)) {
-              unlinkSync(filePath);
-            }
             // Also delete public canvas file
             const publicPath = join(process.cwd(), 'data', 'canvases', siteId, topicSlug, `${subtopicSlug}-public.json`);
-            if (existsSync(publicPath)) {
-              unlinkSync(publicPath);
-            }
+            await queueCanvasWrite(async () => {
+              await rm(filePath, { force: true });
+              await rm(`${filePath}.previous`, { force: true });
+              await rm(publicPath, { force: true });
+            });
             res.setHeader('Content-Type', 'application/json');
             res.setHeader('Access-Control-Allow-Origin', '*');
             res.end(JSON.stringify({ success: true }));
@@ -243,13 +256,11 @@ export function canvasApiPlugin(): Plugin {
       });
 
       // DELETE /__delete-all-canvases — delete all canvas files
-      server.middlewares.use('/__delete-all-canvases', (req, res) => {
+      server.middlewares.use('/__delete-all-canvases', async (req, res) => {
         if (req.method !== 'DELETE') { res.statusCode = 405; res.end('Method not allowed'); return; }
         try {
           const canvasDir = join(process.cwd(), 'data', 'canvases');
-          if (existsSync(canvasDir)) {
-            rmSync(canvasDir, { recursive: true, force: true });
-          }
+          await queueCanvasWrite(() => rm(canvasDir, { recursive: true, force: true }));
           res.setHeader('Content-Type', 'application/json');
           res.setHeader('Access-Control-Allow-Origin', '*');
           res.end(JSON.stringify({ success: true }));

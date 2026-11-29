@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import type { AnimationStep } from '../types';
-import { introDuration, type IntroPlayback } from './playback';
+import { INTRO_SHEEN_VOLUME, introDuration, type IntroPlayback } from './playback';
 
 export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts }: {
   locked: boolean; steps: AnimationStep[]; currentStep: number; audioPlaying: boolean;
@@ -41,7 +41,7 @@ export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, aud
           sounded.current.add(step.id);
           try {
             const audio = new Audio(step.introEffect === 'chapter' ? '/sounds/highlight_line.mp3' : '/sounds/intro-sheen.wav');
-            audio.volume = step.introEffect === 'chapter' ? .2 : .16;
+            audio.volume = step.introEffect === 'chapter' ? .2 : INTRO_SHEEN_VOLUME;
             audio.play().catch(() => {});
           } catch {}
         }

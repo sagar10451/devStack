@@ -1,6 +1,47 @@
 export const SWIPE_SECONDS = .8;
 export const SWIPE_GLOW_SECONDS = 1;
 type Point = { x: number; y: number };
+const geometryByPath = new WeakMap<readonly Point[], { minX: number; maxX: number; minY: number; maxY: number; outline: string }>();
+const emptyClip = 'polygon(0% 0%, 0% 0%, 0% 0%)';
+
+function polygon(points: readonly Point[]) {
+  return points.length < 3 ? emptyClip : `polygon(${points.map(p => `${p.x * 100}% ${p.y * 100}%`).join(', ')})`;
+}
+
+function pathGeometry(points: readonly Point[]) {
+  const cached = geometryByPath.get(points);
+  if (cached) return cached;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const point of points) {
+    minX = Math.min(minX, point.x);
+    maxX = Math.max(maxX, point.x);
+    minY = Math.min(minY, point.y);
+    maxY = Math.max(maxY, point.y);
+  }
+  const geometry = { minX, maxX, minY, maxY, outline: polygon(points) };
+  geometryByPath.set(points, geometry);
+  return geometry;
+}
+
+export const getSwipeOutline = (points: readonly Point[]) => pathGeometry(points).outline;
+
+export function isSwipeInViewport(
+  points: readonly Point[],
+  image: { left: number; top: number; width: number; height: number },
+  viewport: { width: number; height: number },
+) {
+  const { minX, maxX, minY, maxY } = pathGeometry(points);
+  if (viewport.width <= 0 || viewport.height <= 0) return true;
+  // Leave room for the reveal edge and editor selection outline.
+  const padding = 24;
+  return image.left + image.width * maxX >= -padding
+    && image.left + image.width * minX <= viewport.width + padding
+    && image.top + image.height * maxY >= -padding
+    && image.top + image.height * minY <= viewport.height + padding;
+}
 
 function bezierProgress(progress: number, x1: number, y1: number, x2: number, y2: number) {
   if (progress <= 0) return 0;
@@ -32,11 +73,9 @@ function clipRight(points: readonly Point[], x: number): Point[] {
 
 export function swipeRevealAt(points: readonly Point[], elapsed: number) {
   const progress = swipeProgressAt(elapsed);
-  const minX = Math.min(...points.map(p => p.x));
-  const maxX = Math.max(...points.map(p => p.x));
+  const { minX, maxX, outline } = pathGeometry(points);
   const front = minX + (maxX - minX) * progress;
-  const remaining = progress === 0 ? points : progress === 1 ? [] : clipRight(points, front);
-  const maskClip = remaining.length < 3 ? 'polygon(0% 0%, 0% 0%, 0% 0%)' : `polygon(${remaining.map(p => `${p.x * 100}% ${p.y * 100}%`).join(', ')})`;
+  const maskClip = progress === 0 ? outline : progress === 1 ? emptyClip : polygon(clipRight(points, front));
   // Same one-second ease-out envelope as reveal-glow-pulse. Keep glow on a
   // separate outline so its filter never interferes with backdrop grayscale.
   const glow = elapsed < 0 ? 0 : 1 - bezierProgress(elapsed / SWIPE_GLOW_SECONDS, 0, 0, .58, 1);

@@ -4,6 +4,7 @@ import { usePortalSafe } from '../data/portalContext';
 import LessonCanvas from '../canvas/LessonCanvas';
 import PublicMarkdownViewer from '../canvas/PublicMarkdownViewer';
 import type { LessonCanvasData, PublicCanvasData } from '../canvas/types';
+import { CANVAS_REVISION_HEADER, isLessonCanvasData } from '../canvas/canvasSnapshot';
 import { ArrowLeft } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { lazy, Suspense } from 'react';
@@ -20,10 +21,15 @@ interface LessonPageProps {
 }
 
 const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+type LocalCanvasLoad =
+  | { key: string; status: 'loading' | 'error' }
+  | { key: string; status: 'ready'; data: LessonCanvasData | null; revision: string | null };
 
 export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtopicTitle, basePath: _basePath, pdfUrl }: LessonPageProps) {
   const { site } = usePortalSafe();
-  const [canvasData, setCanvasData] = useState<LessonCanvasData | null>(null);
+  const canvasKey = JSON.stringify([site.id, topicSlug, subtopicSlug]);
+  const [localCanvas, setLocalCanvas] = useState<LocalCanvasLoad | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [publicData, setPublicData] = useState<PublicCanvasData | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [publicLoadFailed, setPublicLoadFailed] = useState(false);
@@ -37,17 +43,27 @@ export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtop
   // Load canvas data — always use main subtopicSlug (single file, no _audioNotes split)
   useEffect(() => {
     if (isLocalhost) {
-      setLoaded(false);
-      setCanvasData(null);
-      fetch(`/__load-canvas?siteId=${encodeURIComponent(site.id)}&topicSlug=${encodeURIComponent(topicSlug)}&subtopicSlug=${encodeURIComponent(subtopicSlug)}`)
-        .then(res => res.json())
-        .then((data) => {
-          if (data && data.version) setCanvasData(data as LessonCanvasData);
-          setLoaded(true);
+      const controller = new AbortController();
+      setLocalCanvas(previous => previous?.key === canvasKey && previous.status === 'ready'
+        ? previous : { key: canvasKey, status: 'loading' });
+      fetch(`/__load-canvas?siteId=${encodeURIComponent(site.id)}&topicSlug=${encodeURIComponent(topicSlug)}&subtopicSlug=${encodeURIComponent(subtopicSlug)}`,
+        { cache: 'no-store', signal: controller.signal })
+        .then(async response => {
+          if (!response.ok) throw new Error('Canvas load failed.');
+          const data: unknown = await response.json();
+          const revision = response.headers.get(CANVAS_REVISION_HEADER);
+          if ((data !== null && !isLessonCanvasData(data)) || (data === null) !== (revision === null)) {
+            throw new Error('Invalid canvas response.');
+          }
+          if (!controller.signal.aborted) setLocalCanvas({ key: canvasKey, status: 'ready', data, revision });
         })
         .catch(() => {
-          setLoaded(true);
+          if (!controller.signal.aborted) {
+            setLocalCanvas(previous => previous?.key === canvasKey && previous.status === 'ready'
+              ? previous : { key: canvasKey, status: 'error' });
+          }
         });
+      return () => controller.abort();
     } else {
       // Production: if pdfUrl exists, skip fetching markdown
       if (pdfUrl) {
@@ -69,7 +85,7 @@ export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtop
           setLoaded(true);
         });
     }
-  }, [site.id, topicSlug, subtopicSlug, pdfUrl]);
+  }, [site.id, topicSlug, subtopicSlug, pdfUrl, canvasKey, loadAttempt]);
 
   const handleToggleAudioNotes = useCallback(() => {
     setAudioNotesMode(prev => {
@@ -79,7 +95,7 @@ export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtop
     });
   }, [audioNotesKey]);
 
-  if (!loaded) {
+  if (isLocalhost ? localCanvas?.key !== canvasKey || localCanvas.status === 'loading' : !loaded) {
     return (
       <div className="w-full h-[calc(100vh-78px)] flex items-center justify-center">
         <div className="w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
@@ -144,14 +160,24 @@ export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtop
     return null;
   }
 
-  // Localhost: show full canvas editor
+  if (localCanvas?.status !== 'ready') {
+    return (
+      <div className="flex h-[calc(100vh-78px)] flex-col items-center justify-center gap-3 text-sm text-slate-200" role="alert">
+        <p>Could not load this lesson.</p>
+        <button type="button" className="rounded border border-slate-600 px-3 py-1.5" onClick={() => setLoadAttempt(attempt => attempt + 1)}>Retry</button>
+      </div>
+    );
+  }
+
   return (
     <LessonCanvas
+      key={canvasKey}
       topicSlug={topicSlug}
       subtopicSlug={subtopicSlug}
       topicTitle={topicTitle}
       subtopicTitle={subtopicTitle}
-      initialData={canvasData}
+      initialData={localCanvas.data}
+      initialRevision={localCanvas.revision}
       siteId={site.id}
       watermark={site.watermark}
       backPath={site.basePath || '/'}

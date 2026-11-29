@@ -154,6 +154,8 @@ export interface LessonCanvasData {
   sceneLayout?: boolean;
   /** Saved camera position (scene zoom is independent of preview size). */
   camera?: { x: number; y: number; z: number };
+  /** Page to return to when leaving playback. */
+  editingPageId?: string;
   /** Flat ordered animation steps */
   animationSteps: AnimationStep[];
   /** Sub-topic labels with step ranges (progress tracker) */
@@ -232,6 +234,13 @@ export interface LessonCanvasData {
   pointerArrows?: PointerArrow[];
 }
 
+/** A brush centreline and its radii, normalized to the target image. */
+export interface BrushStroke {
+  points: { x: number; y: number }[];
+  radiusX: number;
+  radiusY: number;
+}
+
 /** A single highlight region drawn on an image shape */
 export interface HighlightRegion {
   id: string;
@@ -248,12 +257,17 @@ export interface HighlightRegion {
   stepId: string;
   /** Page ID */
   pageId: string;
-  /** Type: 'highlight' for color overlay, 'mask' for B&W reveal mask */
-  type?: 'highlight' | 'mask';
-  /** Freehand path points (normalized 0-1 relative to image), used for freehand B&W */
+  /** Color overlay, B&W reveal mask, or a temporary outline glow. */
+  type?: 'highlight' | 'mask' | 'glow';
+  /** Freehand path points (normalized 0-1 relative to the image). */
   path?: { x: number; y: number }[];
+  brush?: BrushStroke;
+  /** The region stays pending until its timeline step is queued. */
+  requiresQueue?: true;
   /** Reveal animation type: 'fade' (default) or 'swipe' (left-to-right wipe) */
   revealType?: 'fade' | 'swipe';
+  /** Render a swipe mask in pure grayscale. Omitted for frosted swipe masks. */
+  noBlur?: boolean;
   /** Shape style: 'rect' (default sharp rectangle) or 'cloud' (organic bumpy blob) */
   shape?: 'rect' | 'cloud';
 }

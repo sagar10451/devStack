@@ -6,9 +6,14 @@ import { BrowserRouter } from 'react-router-dom';
 import { Editor } from 'tldraw';
 import LessonCanvas from '../src/canvas/LessonCanvas';
 import type { LessonCanvasData } from '../src/canvas/types';
-import { PresentationProvider } from '../src/data/presentationContext';
+import { PresentationProvider, usePresentation } from '../src/data/presentationContext';
 
-export function mountLesson(lesson: LessonCanvasData | null) {
+function FixturePresentButton() {
+  const { togglePresentation } = usePresentation();
+  return <button hidden data-testid="fixture-present" onClick={togglePresentation}>Present</button>;
+}
+
+export function mountLesson(lesson: LessonCanvasData | null, showPresentButton = false) {
   const original = Editor.prototype.setCurrentPage;
   Editor.prototype.setCurrentPage = function (...args: Parameters<Editor['setCurrentPage']>) {
     (window as unknown as { __introEditor: Editor }).__introEditor = this;
@@ -16,5 +21,8 @@ export function mountLesson(lesson: LessonCanvasData | null) {
   };
   const host = document.createElement('div'); document.body.appendChild(host);
   const root = document.getElementById('root'); if (root) root.style.display = 'none';
-  createRoot(host).render(<React.StrictMode><BrowserRouter><PresentationProvider><LessonCanvas siteId="intro-test" topicSlug="fixture" subtopicSlug="fixture" topicTitle="Fixture" subtopicTitle="The Rise of Nationalism in Europe" watermark="" backPath="/" initialData={lesson} /></PresentationProvider></BrowserRouter></React.StrictMode>);
+  createRoot(host).render(<React.StrictMode><BrowserRouter><PresentationProvider>
+    {showPresentButton && <FixturePresentButton />}
+    <LessonCanvas siteId="intro-test" topicSlug="fixture" subtopicSlug="fixture" topicTitle="Fixture" subtopicTitle="The Rise of Nationalism in Europe" watermark="" backPath="/" initialData={lesson} />
+  </PresentationProvider></BrowserRouter></React.StrictMode>);
 }

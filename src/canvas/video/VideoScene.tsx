@@ -6,6 +6,8 @@ import type { Editor, TLShapeId, TLPageId } from 'tldraw';
 import { ReactFlow, ReactFlowProvider } from '@xyflow/react';
 import type { Node, Edge } from '@xyflow/react';
 import CanvasEditor from '../CanvasEditor';
+import BrushHighlight from '../BrushHighlight';
+import FreehandGlow from '../FreehandGlow';
 import FreehandSwipeMask from '../FreehandSwipeMask';
 import { introPlaybackAt } from '../intro/playback';
 import { SCENE, getSceneOutputCamera } from '../sceneLayout';
@@ -15,6 +17,9 @@ import { generateHandDrawnHighlightPath } from './highlightGeometry';
 import { VIDEO, documentRecords, includedVideoRecords, shapeStateAt, videoStateAt } from './timeline';
 import type { VideoTimeline } from './timeline';
 import { createFramePlan, reuseUntilFrame } from './framePlan';
+import { getSwipeOutline, isSwipeInViewport, SWIPE_SECONDS } from '../swipeReveal';
+import { GLOW_SECONDS } from '../glowRegion';
+import type { HighlightRegion } from '../types';
 import '../diagram/diagramStyles.css';
 import '@xyflow/react/dist/style.css';
 import './video.css';
@@ -39,11 +44,21 @@ export default function VideoScene({ timeline, onReady, onError }: {
   const [time, setTime] = useState(0);
   const root = useRef<HTMLDivElement>(null);
   const laser = useRef<HTMLCanvasElement>(null);
-  const original = useRef(new Map(documentRecords(timeline.lesson).map(record => [record.id, record])));
-  const state = videoStateAt(timeline, time);
+  const original = useMemo(() => new Map(documentRecords(timeline.lesson).map(record => [record.id, record])), [timeline]);
+  const state = useMemo(() => videoStateAt(timeline, time), [timeline, time]);
   const outputCamera = getSceneOutputCamera(state.camera);
   const lesson = timeline.lesson;
   const framePlan = useMemo(() => createFramePlan(timeline), [timeline]);
+  const eventsById = useMemo(() => new Map(timeline.events.map(event => [event.step.id, event])), [timeline]);
+  const regionsByPage = useMemo(() => {
+    const pages = new Map<string, HighlightRegion[]>();
+    for (const region of lesson.highlightRegions ?? []) {
+      const regions = pages.get(region.pageId) ?? [];
+      regions.push(region);
+      pages.set(region.pageId, regions);
+    }
+    return pages;
+  }, [lesson]);
   const handleMount = useCallback((ed: Editor) => {
     ed.updateInstanceState({ isReadonly: true });
     ed.updateViewportScreenBounds(new Box(0, 0, VIDEO.width, VIDEO.height));
@@ -53,6 +68,8 @@ export default function VideoScene({ timeline, onReady, onError }: {
   useEffect(() => {
     if (!editor) return;
     let cancelled = false;
+    const loadedPageFonts = new Set<string>();
+    const decodedSources = new WeakMap<HTMLImageElement, string>();
     const find = (id: string) => {
       const line = id.match(/^(.*):line:(\d+)$/);
       if (line) return root.current?.querySelector<HTMLElement>(`[data-shape-id="${CSS.escape(line[1])}"] [data-glow-line="${line[2]}"]`);
@@ -62,21 +79,31 @@ export default function VideoScene({ timeline, onReady, onError }: {
       if (!Number.isInteger(frame) || frame < 0 || frame >= timeline.frameCount) throw new Error('Video frame is out of range.');
       const nextTime = frame / VIDEO.fps;
       const next = videoStateAt(timeline, nextTime);
-      editor.stopCameraAnimation();
-      editor.setCurrentPage(next.pageId as TLPageId);
-      await editor.fonts.loadRequiredFontsForCurrentPage();
+      if (editor.getCurrentPageId() !== next.pageId) editor.setCurrentPage(next.pageId as TLPageId);
+      if (!loadedPageFonts.has(next.pageId)) {
+        await editor.fonts.loadRequiredFontsForCurrentPage();
+        loadedPageFonts.add(next.pageId);
+      }
       // Restore positions from the frozen snapshot on every seek. Seeking backwards
       // must be identical to reaching the same frame by playing forwards.
       editor.run(() => {
         for (const shape of editor.getCurrentPageShapes()) {
-          const base = original.current.get(shape.id);
+          const base = original.get(shape.id);
           if (!base) continue;
           const s = shapeStateAt(timeline, shape.id, nextTime);
-          editor.updateShape({ id: shape.id, type: shape.type, x: s.position?.x ?? base.x, y: s.position?.y ?? base.y, opacity: base.opacity ?? 1 });
+          const x = s.position?.x ?? base.x ?? shape.x;
+          const y = s.position?.y ?? base.y ?? shape.y;
+          const opacity = base.opacity ?? 1;
+          if (shape.x !== x || shape.y !== y || shape.opacity !== opacity) {
+            editor.updateShape({ id: shape.id, type: shape.type, x, y, opacity });
+          }
         }
       }, { ignoreShapeLock: true });
-      editor.updateViewportScreenBounds(new Box(0, 0, VIDEO.width, VIDEO.height));
-      editor.setCamera(getSceneOutputCamera(next.camera), { force: true });
+      const targetCamera = getSceneOutputCamera(next.camera);
+      const camera = editor.getCamera();
+      if (camera.x !== targetCamera.x || camera.y !== targetCamera.y || camera.z !== targetCamera.z) {
+        editor.setCamera(targetCamera, { force: true });
+      }
       flushSync(() => setTime(nextTime));
       await settle();
       const stage = root.current;
@@ -127,22 +154,32 @@ export default function VideoScene({ timeline, onReady, onError }: {
       if (active?.parentElement) active.parentElement.scrollTop = Math.max(0, active.offsetTop - active.parentElement.offsetTop - active.parentElement.clientHeight / 2 + active.clientHeight / 2);
       // Freeze overlay CSS animations after applying React's current frame.
       for (const el of stage.querySelectorAll<HTMLElement>('[data-overlay-step]')) {
-        const event = timeline.events.find(e => e.step.id === el.dataset.overlayStep);
+        const event = eventsById.get(el.dataset.overlayStep ?? '');
         if (event) for (const animation of el.getAnimations({ subtree: true })) { animation.pause(); animation.currentTime = Math.max(0, nextTime - event.start) * 1000; }
       }
       // Visibility alone becomes true at the first entrance frame, while the
       // image can still be fully transparent. Match the frozen image opacity
       // so the glass tint cannot appear before the pixels underneath it.
-      for (const el of stage.querySelectorAll<HTMLElement>('[data-mask-image]')) {
-        const image = find(el.dataset.maskImage!);
-        const imageOpacity = image && getComputedStyle(image).visibility === 'visible'
-          ? Number(getComputedStyle(image).opacity) : 0;
-        el.style.opacity = String(imageOpacity * Number(el.dataset.maskOpacity ?? 1));
+      const masks = [...stage.querySelectorAll<HTMLElement>('[data-mask-image]')];
+      const imageOpacities = new Map<string, number>();
+      for (const mask of masks) {
+        const id = mask.dataset.maskImage!;
+        if (imageOpacities.has(id)) continue;
+        const image = find(id);
+        const style = image && getComputedStyle(image);
+        imageOpacities.set(id, style?.visibility === 'visible' ? Number(style.opacity) : 0);
+      }
+      for (const mask of masks) {
+        mask.style.opacity = String((imageOpacities.get(mask.dataset.maskImage!) ?? 0) * Number(mask.dataset.maskOpacity ?? 1));
       }
       drawLaser(nextTime);
       await document.fonts.ready;
       await Promise.all([...stage.querySelectorAll('img')].filter(image => image.getBoundingClientRect().width > 0).map(async image => {
-        if (image.currentSrc || image.src) await image.decode();
+        const source = image.currentSrc || image.src;
+        if (source && (decodedSources.get(image) !== source || !image.complete || !image.naturalWidth)) {
+          await image.decode();
+          decodedSources.set(image, source);
+        }
         if (!image.naturalWidth) throw new Error('An image failed to decode.');
       }));
       await settle();
@@ -190,9 +227,10 @@ export default function VideoScene({ timeline, onReady, onError }: {
       if (!cancelled) onReady({ seekFrame });
     })().catch(error => { if (!cancelled) onError(error); });
     return () => { cancelled = true; };
-  }, [editor, framePlan, lesson, onError, onReady, timeline]);
+  }, [editor, eventsById, framePlan, lesson, onError, onReady, original, timeline]);
 
-  const regions = (lesson.highlightRegions || []).filter(r => r.pageId === state.pageId);
+  const regions = regionsByPage.get(state.pageId) ?? [];
+  const visibilityByImage = new Map<string, boolean>();
   return <div ref={root} className={`video-stage scene-composition ${lesson.bwMode ? 'bw-theme' : ''}`} data-testid="video-stage">
     <div className="video-canvas canvas-locked">
       <CanvasEditor snapshot={lesson.snapshot} onEditorReady={handleMount} onDocumentChange={noop} onLoadError={onError} introPlayback={introPlaybackAt(timeline.events, time)} hideUi />
@@ -205,24 +243,42 @@ export default function VideoScene({ timeline, onReady, onError }: {
       {editor && regions.map(region => {
         const bounds = editor.getShapePageBounds(region.imageShapeId as TLShapeId);
         if (!bounds) return null;
-        const event = timeline.events.find(e => e.step.id === region.stepId);
+        const event = eventsById.get(region.stepId);
         const elapsed = event ? time - event.start : -1;
         const mask = region.type === 'mask';
+        const glow = region.type === 'glow';
         if (!mask && elapsed < 0) return null;
         const freehand = !!region.path && region.path.length > 2;
+        if (glow && (!freehand || elapsed >= GLOW_SECONDS)) return null;
+        const brushHighlight = !mask && region.brush;
         const cam = outputCamera;
-        const x = freehand ? bounds.x : bounds.x + region.x * bounds.w;
-        const y = freehand ? bounds.y : bounds.y + region.y * bounds.h;
-        const w = (freehand ? bounds.w : region.w * bounds.w) * cam.z;
-        const h = (freehand ? bounds.h : region.h * bounds.h) * cam.z;
-        const clipPath = freehand ? `polygon(${region.path!.map(p => `${p.x * 100}% ${p.y * 100}%`).join(',')})` : undefined;
+        const usesImageBounds = freehand || brushHighlight;
+        const x = usesImageBounds ? bounds.x : bounds.x + region.x * bounds.w;
+        const y = usesImageBounds ? bounds.y : bounds.y + region.y * bounds.h;
+        const w = (usesImageBounds ? bounds.w : region.w * bounds.w) * cam.z;
+        const h = (usesImageBounds ? bounds.h : region.h * bounds.h) * cam.z;
         if (mask && elapsed > 2) return null;
         const style = { left: (x + cam.x) * cam.z, top: (y + cam.y) * cam.z, width: w, height: h };
         if (!mask && region.shape === 'cloud') return <svg key={region.id} data-overlay-step={region.stepId} viewBox="0 0 200 50" preserveAspectRatio="none" className="video-region video-highlight-reveal" style={{ ...style, left: style.left - w * .03, top: style.top - h * .15, width: w * 1.06, height: h * 1.3, mixBlendMode: 'multiply' }}><path d={generateHandDrawnHighlightPath(region.id)} fill={region.color} opacity=".82" /></svg>;
-        if (mask && freehand && region.revealType === 'swipe') {
-          if (!shapeStateAt(timeline, region.imageShapeId, time).visible) return null;
-          return <FreehandSwipeMask key={region.id} path={region.path!} elapsed={elapsed} stepId={region.stepId} imageShapeId={region.imageShapeId} frostScale={outputScale} {...style} />;
+        const swipeMask = mask && freehand && region.revealType === 'swipe';
+        if (swipeMask || brushHighlight || glow) {
+          if (swipeMask && elapsed >= SWIPE_SECONDS) return null;
+          if (region.path && !isSwipeInViewport(region.path, style, VIDEO)) return null;
+          if (!visibilityByImage.has(region.imageShapeId)) {
+            visibilityByImage.set(region.imageShapeId, shapeStateAt(timeline, region.imageShapeId, time).visible);
+          }
+          if (!visibilityByImage.get(region.imageShapeId)) return null;
+          if (glow) {
+            return <FreehandGlow key={region.id} path={region.path!} elapsed={elapsed}
+              stepId={region.stepId} scale={outputScale} {...style} />;
+          }
+          if (brushHighlight) {
+            return <BrushHighlight key={region.id} brush={brushHighlight} color={region.color} elapsed={elapsed}
+              stepId={region.stepId} {...style} />;
+          }
+          return <FreehandSwipeMask key={region.id} path={region.path!} brush={region.brush} noBlur={region.noBlur} elapsed={elapsed < 0 ? -1 : elapsed} stepId={region.stepId} imageShapeId={region.imageShapeId} frostScale={outputScale} {...style} />;
         }
+        const clipPath = freehand ? getSwipeOutline(region.path!) : undefined;
         return <div key={region.id}>
           <div data-overlay-step={region.stepId} className={`video-region ${!mask ? 'video-highlight-reveal' : elapsed >= 0 ? freehand ? 'mask-fade-reveal' : 'mask-radial-reveal' : ''}`}
             style={{ ...style, clipPath, borderRadius: freehand ? 0 : 6 * outputScale, background: mask ? 'transparent' : region.color, backdropFilter: mask ? 'grayscale(1)' : undefined, mixBlendMode: mask ? undefined : 'multiply' }} />

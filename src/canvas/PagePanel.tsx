@@ -12,6 +12,7 @@ interface PagePanelProps {
   editor: Editor | null;
   isLocked: boolean;
   onShowTopics?: () => void;
+  onPageCreated?: (pageId: string) => void;
   excludedPages?: Set<string>;
   onToggleExclude?: (pageId: string) => void;
 }
@@ -24,7 +25,7 @@ interface PageInfo {
   isCurrent: boolean;
 }
 
-export default function PagePanel({ editor, isLocked, onShowTopics, excludedPages, onToggleExclude }: PagePanelProps) {
+export default function PagePanel({ editor, isLocked, onShowTopics, onPageCreated, excludedPages, onToggleExclude }: PagePanelProps) {
   const [pages, setPages] = useState<PageInfo[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
@@ -58,8 +59,11 @@ export default function PagePanel({ editor, isLocked, onShowTopics, excludedPage
     if (!editor) return;
     const id = PageRecordType.createId();
     editor.createPage({ id, name: `Page ${editor.getPages().length + 1}` });
-    if (editor.getPage(id)) editor.setCurrentPage(id);
-  }, [editor]);
+    if (editor.getPage(id)) {
+      onPageCreated?.(id);
+      editor.setCurrentPage(id);
+    }
+  }, [editor, onPageCreated]);
 
   const deletePage = useCallback((pageId: string) => {
     if (!editor) return;

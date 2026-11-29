@@ -1,5 +1,5 @@
-import { useCallback, useRef, memo } from 'react';
-import { Tldraw, loadSnapshot } from 'tldraw';
+import { createContext, useCallback, useContext, useRef, memo } from 'react';
+import { AssetToolbarItem, DefaultToolbar, HandToolbarItem, SelectToolbarItem, Tldraw, loadSnapshot } from 'tldraw';
 import type { Editor } from 'tldraw';
 import 'tldraw/tldraw.css';
 import { CodeBlockShapeUtil } from './shapes/CodeBlockShape';
@@ -11,6 +11,25 @@ import { IntroShapeUtil, IntroPlaybackContext } from './intro/IntroShape';
 import { INTRO_EDITING, type IntroPlayback } from './intro/playback';
 
 const customShapeUtils = [CodeBlockShapeUtil, MarkdownBlockShapeUtil, GlowNotesShapeUtil, StickyNoteShapeUtil, ChapterNameShapeUtil, IntroShapeUtil];
+const CanvasToolSwitch = createContext<(() => void) | undefined>(undefined);
+function LessonToolbar() {
+  const onSwitchTool = useContext(CanvasToolSwitch);
+  return (
+    <div onClickCapture={event => {
+      if (event.target instanceof Element && event.target.closest('button')) onSwitchTool?.();
+    }}>
+      <DefaultToolbar minItems={3} maxItems={3}>
+        <SelectToolbarItem />
+        <HandToolbarItem />
+        <AssetToolbarItem />
+      </DefaultToolbar>
+    </div>
+  );
+}
+const canvasComponents = {
+  PageMenu: null, MainMenu: null, QuickActions: null, ActionsMenu: null, HelpMenu: null,
+  NavigationPanel: null, Toolbar: LessonToolbar,
+};
 
 interface CanvasEditorProps {
   snapshot: unknown | null;
@@ -19,6 +38,7 @@ interface CanvasEditorProps {
   hideUi?: boolean;
   onLoadError?: (error: Error) => void;
   introPlayback?: IntroPlayback;
+  onSwitchTool?: () => void;
 }
 
 export default memo(function CanvasEditor({
@@ -28,6 +48,7 @@ export default memo(function CanvasEditor({
   hideUi = false,
   onLoadError,
   introPlayback = INTRO_EDITING,
+  onSwitchTool,
 }: CanvasEditorProps) {
   const editorRef = useRef<Editor | null>(null);
 
@@ -51,14 +72,14 @@ export default memo(function CanvasEditor({
   }, [snapshot, onEditorReady, onDocumentChange, onLoadError]);
 
   return (
-    <div className="w-full h-full">
-      <IntroPlaybackContext.Provider value={introPlayback}><Tldraw
+    <div className="w-full h-full lesson-canvas-editor">
+      <CanvasToolSwitch.Provider value={onSwitchTool}><IntroPlaybackContext.Provider value={introPlayback}><Tldraw
         onMount={handleMount}
         hideUi={hideUi}
         shapeUtils={customShapeUtils}
         colorScheme="dark"
-        components={{ PageMenu: null, MainMenu: null, QuickActions: null, ActionsMenu: null, HelpMenu: null }}
-      /></IntroPlaybackContext.Provider>
+        components={canvasComponents}
+      /></IntroPlaybackContext.Provider></CanvasToolSwitch.Provider>
     </div>
   );
 });

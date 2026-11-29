@@ -1,6 +1,8 @@
 import { VIDEO, documentRecords, videoStateAt } from './timeline.ts';
 import type { VideoTimeline } from './timeline.ts';
 import { SWIPE_SECONDS, SWIPE_GLOW_SECONDS } from '../swipeReveal.ts';
+import { GLOW_SECONDS } from '../glowRegion.ts';
+import { BRUSH_HIGHLIGHT_SECONDS } from '../brushMask.ts';
 import { introDuration } from '../intro/playback.ts';
 
 export interface FramePlan {
@@ -60,7 +62,11 @@ export function createFramePlan(timeline: VideoTimeline): FramePlan {
   for (const region of timeline.lesson.highlightRegions || []) {
     const event = events.get(region.stepId);
     if (!event || !timeline.pages.includes(region.pageId)) continue;
-    if (region.type === 'mask') {
+    if (region.type === 'glow') {
+      moving(event.start, event.start + GLOW_SECONDS);
+    } else if (region.type === 'highlight' && region.brush) {
+      moving(event.start, event.start + BRUSH_HIGHLIGHT_SECONDS);
+    } else if (region.type === 'mask') {
       at(event.start + .8); at(event.start + 1); at(event.start + 2);
       if (region.path?.length && region.revealType === 'swipe') {
         at(event.start + SWIPE_SECONDS);

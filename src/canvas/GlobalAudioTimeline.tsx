@@ -11,7 +11,10 @@ import type { AnimationStep } from './types';
 import type { Editor } from 'tldraw';
 import type { DiagramData } from './diagram/diagramTypes';
 import { getShapeIcon } from './TimelineBar';
+import { TIMELINE_CARD_WIDTH, TIMELINE_SEPARATOR_WIDTH, TIMELINE_TRACK_PADDING, useTimelineWindow } from './useTimelineWindow';
+import { isOverlayStep } from './stepVisibility';
 
+const noPages: ReturnType<Editor['getPages']> = [];
 const PAGE_COLORS_HEX = [
   '#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#f43f5e', '#06b6d4', '#f97316', '#6366f1',
 ];
@@ -92,24 +95,27 @@ export default function GlobalAudioTimeline({
   const [minimized, setMinimized] = useState(false);
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
 
-  const pages = editor?.getPages() || [];
-  const pageIds = pages.map(p => p.id as string);
+  const pages = editor?.getPages() ?? noPages;
+  const pageIds = useMemo(() => pages.map(p => p.id as string), [pages]);
 
   // ─── Build unified step list ────────────────────────────────────────────
   const unifiedSteps = useMemo((): UnifiedStep[] => {
     const result: UnifiedStep[] = [];
     const stepsByPage = new Map<string, AnimationStep[]>();
+    const introPages = new Set<string>();
     for (const step of steps) {
       const pid = step.pageId || 'page:page';
+      if (step.introEffect) introPages.add(pid);
       if (!stepsByPage.has(pid)) stepsByPage.set(pid, []);
       stepsByPage.get(pid)!.push(step);
     }
 
+    const firstContentPage = pageIds.find(id => !introPages.has(id));
     for (let pi = 0; pi < pageIds.length; pi++) {
       const pid = pageIds[pi];
 
       // Topic (page 1 only)
-      if (pid === pageIds.find(id => !steps.some(step => step.pageId === id && step.introEffect)) && pageTopicVisible.has(pid)) {
+      if (pid === firstContentPage && pageTopicVisible.has(pid)) {
         result.push({
           id: `__topic__${pid}`,
           type: 'topic',
@@ -145,6 +151,15 @@ export default function GlobalAudioTimeline({
     }
     return result;
   }, [steps, pageIds, pageTopicVisible, pageSubtitleVisible, pageTopics, pageSubtitles, pageTopicModes, pageSubtitleModes]);
+  const offsets = useMemo(() => {
+    const positions = [0];
+    unifiedSteps.forEach((step, index) => {
+      const separator = index > 0 && unifiedSteps[index - 1].pageId !== step.pageId;
+      positions.push(positions[index] + TIMELINE_CARD_WIDTH + (separator ? TIMELINE_SEPARATOR_WIDTH : 0));
+    });
+    return positions;
+  }, [unifiedSteps]);
+  const track = useTimelineWindow(offsets, minimized);
 
   // ─── Compute start times (with 500ms gap between cards) ──────────────────
   const startTimesMap = useMemo(() => {
@@ -304,9 +319,6 @@ export default function GlobalAudioTimeline({
     audio.play().catch(() => {});
   }, [audioFileUrl, startTimesMap, audioDurations, unifiedSteps]);
 
-  // ─── Track page boundaries for separators ───────────────────────────────
-  let lastPageId = '';
-
   return (
     <div className="flex-shrink-0 bg-[#0a0a14] border-t border-[#1a1a2e]">
       {/* ─── Header ─────────────────────────────────────────────────────── */}
@@ -342,14 +354,16 @@ export default function GlobalAudioTimeline({
 
       {/* ─── Cards track ────────────────────────────────────────────────── */}
       {!minimized && (
-        <div className="flex items-stretch gap-0 px-3 py-3 overflow-x-auto" style={{ minHeight: 140, overscrollBehavior: 'contain' }}>
+        <div ref={track.ref} onScroll={track.updateWindow} className="flex items-stretch gap-0 py-3 overflow-x-auto" style={{ minHeight: 140, overscrollBehavior: 'contain', overflowAnchor: 'none', paddingInline: TIMELINE_TRACK_PADDING }}>
           {unifiedSteps.length === 0 ? (
             <div className="flex-1 flex items-center justify-center">
               <p className="text-[11px] text-slate-600">No steps or topics/subtitles</p>
             </div>
           ) : (
             <>
-              {unifiedSteps.map((us, idx) => {
+              <div aria-hidden className="shrink-0" style={{ width: track.before }} />
+              {unifiedSteps.slice(track.start, track.end).map((us, index) => {
+                const idx = track.start + index;
                 const pid = us.pageId;
                 const pageIdx = pageIds.indexOf(pid);
                 const pageColor = PAGE_COLORS_HEX[Math.max(0, pageIdx) % PAGE_COLORS_HEX.length];
@@ -362,8 +376,7 @@ export default function GlobalAudioTimeline({
                 const isMerged = idx > 0 && audioDurations[`__merge_${us.id}`] === 1;
 
                 // Page separator
-                const showSep = pid !== lastPageId && lastPageId !== '' && pageIds.length > 1;
-                lastPageId = pid;
+                const showSep = idx > 0 && unifiedSteps[idx - 1].pageId !== pid;
 
                 // Card styling by type
                 const isVirtual = us.type === 'topic' || us.type === 'subtitle';
@@ -378,7 +391,7 @@ export default function GlobalAudioTimeline({
                 let isSelected = false;
                 let isManualCard = false;
                 if (us.step) {
-                  if (us.step.label === 'Highlight' || us.step.label === 'Paint B&W' || us.step.label === 'Mask' || us.step.label === 'Pointer') {
+                  if (isOverlayStep(us.step)) {
                     info = { icon: null, label: us.step.label };
                   } else if (us.step.shapeIds.length > 0) {
                     info = getShapeIcon(editor, us.step.shapeIds[0], diagramData);
@@ -392,12 +405,13 @@ export default function GlobalAudioTimeline({
                 return (
                   <div key={us.id} className="flex items-stretch">
                     {showSep && (
-                      <div className="flex-shrink-0 w-[3px] mx-1.5 self-stretch rounded-full" style={{ backgroundColor: `${pageColor}40` }} />
+                      <div className="flex-shrink-0 self-stretch rounded-full" style={{ width: TIMELINE_SEPARATOR_WIDTH - 12, marginInline: 6, backgroundColor: `${pageColor}40` }} />
                     )}
                     <div
                       onMouseEnter={() => setHoveredStepId(us.id)}
                       onMouseLeave={() => setHoveredStepId(null)}
-                      className={`flex-shrink-0 w-44 rounded-lg border flex flex-col overflow-hidden transition-all mx-1 ${
+                      style={{ width: TIMELINE_CARD_WIDTH - 8, marginInline: 4 }}
+                      className={`flex-shrink-0 rounded-lg border flex flex-col overflow-hidden transition-all ${
                         isMerged
                           ? 'border-purple-400/50 bg-purple-500/8 shadow-[0_0_8px_rgba(168,85,247,0.1)]'
                           : isActive
@@ -497,6 +511,7 @@ export default function GlobalAudioTimeline({
                   </div>
                 );
               })}
+              <div aria-hidden className="shrink-0" style={{ width: track.after }} />
             </>
           )}
         </div>

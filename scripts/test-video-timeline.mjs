@@ -6,6 +6,10 @@ import { createFramePlan, reuseUntilFrame } from '../src/canvas/video/framePlan.
 import { SWIPE_SECONDS, swipeProgressAt, swipeRevealAt } from '../src/canvas/swipeReveal.ts';
 import { INTRO_ELECTRIC_SECONDS, logoSheenStateAt, introPlaybackAt } from '../src/canvas/intro/playback.ts';
 import { isShapeVisibleAtStep } from '../src/canvas/stepVisibility.ts';
+import { BRUSH_BW_LABEL, BRUSH_HIGHLIGHT_LABEL, BRUSH_HIGHLIGHT_SECONDS, getBrushGeometry, getBrushHighlightPath } from '../src/canvas/brushMask.ts';
+import { GLOW_STEP_LABEL, getGlowLoopPath, lightSweepProgressAt } from '../src/canvas/glowRegion.ts';
+import { getPendingQueueRegions, PAINT_BW_NO_BLUR_LABEL, queuedRegionStep } from '../src/canvas/regionQueue.ts';
+import { getTimedRegionSound } from '../src/canvas/regionSounds.ts';
 
 function lesson(steps = []) {
   return {
@@ -79,6 +83,93 @@ test('overlay-only steps and timing-only steps never hide their base image', () 
   assert.equal(shapeStateAt(overlays, 'shape:a', 0).visible, true);
   const timing = compileVideoTimeline(lesson([step('wait', { action: 'none' })]));
   assert.equal(shapeStateAt(timing, 'shape:a', 0).visible, true);
+});
+test('Brush Highlight needs its own queued step and exports its full reveal', () => {
+  const image = step('image');
+  const exit = step('exit', { action: 'exit' });
+  const highlight = step('brush-highlight', { label: BRUSH_HIGHLIGHT_LABEL, duration: 100 });
+  const source = lesson([image, exit]);
+  source.globalAudioDurations = { image: .2, exit: .2, [highlight.id]: .1 };
+  const brush = { points: [{ x: .2, y: .4 }, { x: .5, y: .55 }], radiusX: .02, radiusY: .025 };
+  source.highlightRegions = [{
+    id: 'stroke', type: 'highlight', color: '#FFE66D', x: 0, y: 0, w: 1, h: 1,
+    imageShapeId: 'shape:a', pageId: 'page:a', stepId: highlight.id, brush, path: getBrushGeometry(brush).path,
+  }];
+  assert.match(videoPreflight(source).join(' '), /Add every brush stroke/);
+  source.animationSteps.push({ ...highlight, label: BRUSH_BW_LABEL });
+  assert.match(videoPreflight(source).join(' '), /Add every brush stroke/);
+  source.animationSteps[2] = highlight;
+  assert.deepEqual(videoPreflight(source), []);
+  assert.equal(isShapeVisibleAtStep(source.animationSteps, 'shape:a', 2), false);
+  const timeline = compileVideoTimeline(source, 0, 0);
+  const { start } = timeline.events[2];
+  assert.equal(shapeStateAt(timeline, 'shape:a', start).visible, false);
+  assert.ok(timeline.duration >= start + BRUSH_HIGHLIGHT_SECONDS);
+  assert.ok(createFramePlan(timeline).dynamicWindows.some(window => window.start <= start * 30 && window.end >= (start + BRUSH_HIGHLIGHT_SECONDS) * 30));
+});
+test('Brush Highlight traces an elbow stroke from its drawn start at brush width', () => {
+  const brush = { points: [{ x: .7, y: .2 }, { x: .3, y: .2 }, { x: .3, y: .6 }], radiusX: .02, radiusY: .02 };
+  const coordinates = progress => getBrushHighlightPath(brush, progress).match(/[\d.]+,[\d.]+/g).map(pair => pair.split(',').map(Number));
+  const early = coordinates(.25);
+  assert.equal(Math.min(...early.map(([x]) => x)), .48);
+  assert.ok(Math.abs(Math.max(...early.map(([, y]) => y)) - Math.min(...early.map(([, y]) => y)) - .04) < 1e-6);
+  const turning = coordinates(.75);
+  assert.equal(Math.max(...turning.map(([, y]) => y)), .42);
+  assert.equal(getBrushHighlightPath(brush, 1), getBrushGeometry(brush).outline);
+});
+test('all three drawing tools share the export queue and older saved loops keep their steps', () => {
+  const path = [{ x: .1, y: .1 }, { x: .3, y: .1 }, { x: .3, y: .3 }];
+  const base = { color: '#fff8db', x: 0, y: 0, w: 1, h: 1, imageShapeId: 'shape:a', pageId: 'page:a', path };
+  const glow = { ...base, id: 'glow', stepId: 'glow', type: 'glow', requiresQueue: true };
+  const noBlur = { ...base, id: 'no-blur', stepId: 'no-blur', type: 'mask', revealType: 'swipe', noBlur: true, requiresQueue: true };
+  const brush = { ...base, id: 'brush', stepId: 'brush', type: 'highlight', brush: { points: path, radiusX: .02, radiusY: .03 } };
+  const legacy = { ...base, id: 'legacy', stepId: 'legacy', type: 'mask', revealType: 'swipe', noBlur: true };
+  const source = lesson([step(legacy.stepId, { label: 'Paint B&W' })]);
+  source.highlightRegions = [glow, noBlur, brush, legacy];
+  const pending = () => getPendingQueueRegions(source.highlightRegions, source.animationSteps);
+  assert.deepEqual(pending(), [glow, noBlur, brush]);
+  assert.match(videoPreflight(source).join(' '), /pending stroke/);
+  for (const region of [noBlur, brush, glow]) source.animationSteps.push(step(region.stepId, queuedRegionStep(region)));
+  assert.deepEqual(source.animationSteps.map(step => step.label), ['Paint B&W', PAINT_BW_NO_BLUR_LABEL, BRUSH_HIGHLIGHT_LABEL, GLOW_STEP_LABEL]);
+  assert.deepEqual(pending(), []);
+  assert.deepEqual(videoPreflight(source), []);
+  const timeline = compileVideoTimeline(source);
+  assert.equal(shapeStateAt(timeline, 'shape:a', 0).animation, undefined);
+});
+test('timed sound cues distinguish no-blur masks, frosted masks and glow', () => {
+  const path = [{ x: .1, y: .1 }, { x: .4, y: .1 }, { x: .4, y: .4 }];
+  const mask = { type: 'mask', revealType: 'swipe', path };
+  assert.equal(getTimedRegionSound({ ...mask, noBlur: true }).file, 'swipe2.mp3');
+  assert.equal(getTimedRegionSound(mask).file, 'highlight_line.mp3');
+  assert.equal(getTimedRegionSound({ type: 'glow', path }).file, 'short_reveal.mp3');
+  assert.equal(getTimedRegionSound({ type: 'glow', path: [] }), undefined);
+});
+test('0.5 sec Glow sweeps across the loop and slows near the center', () => {
+  const path = [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
+  assert.equal(getGlowLoopPath(path, 2), 'M0,0L2,0L2,1L0,1Z');
+  assert.equal(lightSweepProgressAt(-.01), undefined);
+  assert.equal(lightSweepProgressAt(0), 0);
+  assert.equal(lightSweepProgressAt(.25), .5);
+  const centerTravel = lightSweepProgressAt(.3) - lightSweepProgressAt(.2);
+  assert.ok(centerTravel > 0 && centerTravel < lightSweepProgressAt(.1));
+  assert.equal(lightSweepProgressAt(.5), undefined);
+});
+test('saved glow steps export half a second of motion and end with a clear frame', () => {
+  const source = lesson([step('glow', { label: '1 sec Glow', duration: 1000 })]);
+  source.globalAudioDurations = { glow: .1 };
+  source.highlightRegions = [{
+    id: 'loop', type: 'glow', color: '#fff8db', x: 0, y: 0, w: 1, h: 1,
+    imageShapeId: 'shape:a', pageId: 'page:a', stepId: 'glow',
+    path: [{ x: .1, y: .1 }, { x: .2, y: .1 }, { x: .2, y: .2 }],
+  }];
+  assert.deepEqual(videoPreflight(source), []);
+  const timeline = compileVideoTimeline(source, 0, 0);
+  assert.equal(timeline.steps[0].label, GLOW_STEP_LABEL);
+  assert.equal(timeline.steps[0].duration, 500);
+  assert.equal(source.animationSteps[0].duration, 1000);
+  assert.equal(timeline.frameCount, 16);
+  assert.equal(shapeStateAt(timeline, 'shape:a', 0).animation, undefined);
+  assert.equal(reuseUntilFrame(createFramePlan(timeline), 7, false), 8);
 });
 test('audio and laser tails determine the full duration without accumulating frame drift', () => {
   const source = lesson([step('first')]);

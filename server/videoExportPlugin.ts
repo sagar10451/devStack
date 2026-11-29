@@ -10,13 +10,22 @@ import puppeteer from 'puppeteer-core';
 import { compareRasterFrames } from './frameComparison.ts';
 import { compileVideoTimeline, includedVideoRecords, VIDEO, videoPreflight } from '../src/canvas/video/timeline.ts';
 import type { VideoPayload, VideoTimeline } from '../src/canvas/video/timeline.ts';
+import { BRUSH_BW_LABEL, BRUSH_HIGHLIGHT_LABEL } from '../src/canvas/brushMask.ts';
+import { PAINT_BW_NO_BLUR_LABEL } from '../src/canvas/regionQueue.ts';
+import { BRUSH_HIGHLIGHT_SOUND_VOLUME, getTimedRegionSound } from '../src/canvas/regionSounds.ts';
+import { INTRO_SHEEN_VOLUME } from '../src/canvas/intro/playback.ts';
 
 type JobState = 'preparing' | 'rendering' | 'encoding' | 'validating' | 'complete' | 'failed' | 'cancelled';
+interface RenderMetrics {
+  capturedFrames: number; reusedFrames: number; preparationMs: number; renderMs: number;
+  seekMs: number; captureMs: number; encoderWriteMs: number;
+  encodingMs: number; validationMs: number; totalMs: number;
+}
 interface Job {
   id: string; payload: VideoPayload; state: JobState; framesRendered: number;
   frameCount: number; duration: number; audioDuration: number; error?: string;
   output?: string; controller: AbortController;
-  metrics?: { capturedFrames: number; reusedFrames: number; preparationMs: number; renderMs: number; encodingMs: number; validationMs: number; totalMs: number };
+  metrics?: RenderMetrics;
 }
 interface Track { file: string; start: number; volume: number; loop?: boolean; length?: number }
 const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
@@ -105,24 +114,36 @@ async function prepareAudio(job: Job, work: string, projectRoot: string) {
   // Match the sound assets used by the editor's timeline actions. No computer
   // audio or microphone is recorded; all sound is mixed from frozen source files.
   const sounds = new Map<string, string>();
+  const regionSoundsByStep = new Map<string, Map<string, number>>();
+  for (const region of lesson.highlightRegions ?? []) {
+    const cue = getTimedRegionSound(region);
+    if (!cue) continue;
+    const cues = regionSoundsByStep.get(region.stepId) ?? new Map<string, number>();
+    cues.set(cue.file, cue.volume);
+    regionSoundsByStep.set(region.stepId, cues);
+  }
   for (const event of timeline.events) {
     let sound: string | undefined, volume = .7;
-    if (event.step.label === 'Highlight' || event.step.introEffect === 'chapter') { sound = 'highlight_line.mp3'; volume = .2; }
-    if (event.step.introEffect === 'electricity') { sound = 'intro-sheen.wav'; volume = .16; }
-    if (['Mask', 'Paint B&W'].includes(event.step.label)) {
-      const swipe = lesson.highlightRegions?.some(region => region.stepId === event.step.id && region.type === 'mask' && region.revealType === 'swipe' && (region.path?.length || 0) > 2);
-      sound = swipe ? 'highlight_line.mp3' : 'border_animation.mp3';
-      if (swipe) volume = .2;
+    if (event.step.label === 'Highlight' || event.step.label === BRUSH_HIGHLIGHT_LABEL || event.step.introEffect === 'chapter') {
+      sound = 'highlight_line.mp3';
+      volume = event.step.label === BRUSH_HIGHLIGHT_LABEL ? BRUSH_HIGHLIGHT_SOUND_VOLUME : .2;
+    }
+    if (event.step.introEffect === 'electricity') { sound = 'intro-sheen.wav'; volume = INTRO_SHEEN_VOLUME; }
+    const cues = regionSoundsByStep.get(event.step.id) ?? new Map<string, number>();
+    if (['Mask', 'Paint B&W', PAINT_BW_NO_BLUR_LABEL, BRUSH_BW_LABEL].includes(event.step.label)) {
+      if (!cues.has('highlight_line.mp3') && !cues.has('swipe2.mp3')) sound = 'border_animation.mp3';
     }
     if (event.step.action === 'topicRollCall' || event.step.action === 'topicGlowOne') sound = 'short_reveal.mp3';
-    if (!sound) continue;
-    let file = sounds.get(sound);
-    if (!file) {
-      file = join(work, sound);
-      await copyFile(projectFile(join(projectRoot, 'public', 'sounds'), sound), file).catch(() => { throw new Error(`Missing sound effect: ${sound}`); });
-      sounds.set(sound, file);
+    if (sound && !cues.has(sound)) cues.set(sound, volume);
+    for (const [name, cueVolume] of cues) {
+      let file = sounds.get(name);
+      if (!file) {
+        file = join(work, name);
+        await copyFile(projectFile(join(projectRoot, 'public', 'sounds'), name), file).catch(() => { throw new Error(`Missing sound effect: ${name}`); });
+        sounds.set(name, file);
+      }
+      tracks.push({ file, start: event.start, volume: cueVolume });
     }
-    tracks.push({ file, start: event.start, volume });
   }
   return { timeline, tracks };
 }
@@ -138,7 +159,10 @@ async function validateVideo(file: string, timeline: VideoTimeline, hasAudio: bo
 
 export async function renderVideoJob(job: Job, baseURL: string, projectRoot: string) {
   const started = performance.now();
-  const metrics = { capturedFrames: 0, reusedFrames: 0, preparationMs: 0, renderMs: 0, encodingMs: 0, validationMs: 0, totalMs: 0 };
+  const metrics: RenderMetrics = {
+    capturedFrames: 0, reusedFrames: 0, preparationMs: 0, renderMs: 0,
+    seekMs: 0, captureMs: 0, encoderWriteMs: 0, encodingMs: 0, validationMs: 0, totalMs: 0,
+  };
   job.metrics = metrics;
   const work = await mkdtemp(join(tmpdir(), 'devstack-video-'));
   let browserVersion = '';
@@ -195,15 +219,21 @@ export async function renderVideoJob(job: Job, baseURL: string, projectRoot: str
         signal.throwIfAborted();
         if (pageError) throw new Error(`Video stage error: ${pageError}`);
         if (!cachedPNG || frame >= reuseUntil) {
+          const seekStarted = performance.now();
           const result = await frameDeadline(page.evaluate(async frame => {
             return await (globalThis as unknown as { __lessonVideo: { seekFrame: (frame: number) => Promise<{ reuseUntilFrame?: number } | void> } }).__lessonVideo.seekFrame(frame);
           }, frame));
+          const captureStarted = performance.now();
+          metrics.seekMs += captureStarted - seekStarted;
           cachedPNG = await captureFrame();
+          metrics.captureMs += performance.now() - captureStarted;
           reuseUntil = result && Number.isInteger(result.reuseUntilFrame) && result.reuseUntilFrame! > frame ? Math.min(timeline.frameCount, result.reuseUntilFrame!) : frame + 1;
           metrics.capturedFrames++;
         } else metrics.reusedFrames++;
         if (frame === 0) firstFrame = Buffer.from(cachedPNG);
+        const writeStarted = performance.now();
         await new Promise<void>((accept, reject) => encoder.stdin.write(cachedPNG!, error => error ? reject(error) : accept()));
+        metrics.encoderWriteMs += performance.now() - writeStarted;
         job.framesRendered = frame + 1;
       }
       // Finish the encoder before the backward-seek check, so a browser wait
@@ -232,6 +262,9 @@ export async function renderVideoJob(job: Job, baseURL: string, projectRoot: str
       }
     } catch (error) { encoder.stdin.destroy(); encoder.kill('SIGKILL'); await encoded.catch(() => {}); throw error; }
     metrics.renderMs = Math.round(performance.now() - renderStarted);
+    metrics.seekMs = Math.round(metrics.seekMs);
+    metrics.captureMs = Math.round(metrics.captureMs);
+    metrics.encoderWriteMs = Math.round(metrics.encoderWriteMs);
     await browser.close(); browser = undefined;
     job.state = 'encoding';
     const encodingStarted = performance.now();

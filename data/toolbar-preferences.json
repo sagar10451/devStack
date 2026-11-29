@@ -21,7 +21,6 @@
       "topic",
       "subtitle",
       "public",
-      "drawhighlight",
       "logoglow",
       "chaptername",
       "splitter",
@@ -33,7 +32,10 @@
       "bw",
       "guideheight",
       "drawhighlightr",
-      "sidebar"
+      "sidebar",
+      "paintbwfrees",
+      "drawhighlight",
+      "brushbw"
     ]
   }
 }

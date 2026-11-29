@@ -6,7 +6,11 @@ import { getSceneCamera, setSceneCamera } from './sceneLayout';
  * Cards are reordered via Move menu (no drag).
  */
 
-import { useCallback, useRef, useState, useEffect } from 'react';
+import { useCallback, useRef, useState, useEffect, useMemo } from 'react';
+import { TIMELINE_CARD_WIDTH, TIMELINE_TRACK_PADDING, useTimelineWindow } from './useTimelineWindow';
+import { BRUSH_HIGHLIGHT_LABEL, isBrushStep } from './brushMask';
+import { isGlowStepLabel } from './glowRegion';
+import { isOverlayStep } from './stepVisibility';
 import {
   Trash2, Camera, CameraOff, ChevronDown, ChevronUp, Plus, Eye, Volume2, VolumeX,
   Type, Square, ArrowRight, Image, Pencil, Circle, Triangle, Star, Minus,
@@ -28,6 +32,7 @@ interface TimelineBarProps {
   highlightedStepId?: string | null;
   onStepHighlight?: (stepId: string | null) => void;
   onRegionsRepoint?: (removedStepIds: string[], survivingStepId: string) => void;
+  queuedRegionStepIds: ReadonlySet<string>;
   fullyCollapsed?: boolean;
   onFullyCollapsedChange?: (v: boolean) => void;
   roughMode?: boolean;
@@ -201,6 +206,7 @@ export default function TimelineBar({
   highlightedStepId,
   onStepHighlight,
   onRegionsRepoint,
+  queuedRegionStepIds,
   fullyCollapsed: _fullyCollapsed = false,
   onFullyCollapsedChange,
   roughMode = false,
@@ -209,33 +215,12 @@ export default function TimelineBar({
   onPlayAudioAt,
   onStopAudio,
 }: TimelineBarProps) {
-  const scrollRef = useRef<HTMLDivElement>(null);
   const [minimized, setMinimized] = useState(false);
   const [selectedCardIds, setSelectedCardIds] = useState<Set<string>>(new Set());
   const [moveMenuStepId, setMoveMenuStepId] = useState<string | null>(null);
   const [audioPreviewStepId, setAudioPreviewStepId] = useState<string | null>(null);
   const [moveInput, setMoveInput] = useState('');
   const [moveMode, setMoveMode] = useState<'after' | 'before'>('after');
-
-  // Auto-scroll timeline to selected card
-  useEffect(() => {
-    if (!scrollRef.current || selectedShapeIds.length === 0 || minimized) return;
-    const selectedStepIndex = steps.findIndex(s => s.shapeIds.some(id => selectedShapeIds.includes(id)));
-    if (selectedStepIndex === -1) return;
-    const card = scrollRef.current.querySelector(`[data-timeline-index="${selectedStepIndex}"]`) as HTMLElement | null;
-    if (!card) return;
-    const container = scrollRef.current;
-    const cardLeft = card.offsetLeft;
-    const cardWidth = card.offsetWidth;
-    const containerLeft = container.scrollLeft;
-    const containerWidth = container.clientWidth;
-    if (cardLeft < containerLeft || cardLeft + cardWidth > containerLeft + containerWidth) {
-      container.scrollTo({
-        left: cardLeft - containerWidth / 2 + cardWidth / 2,
-        behavior: 'smooth',
-      });
-    }
-  }, [selectedShapeIds, steps, minimized]);
 
   const updateStep = useCallback((id: string, updates: Partial<AnimationStep>) => {
     onStepsChange(steps.map(s => s.id === id ? { ...s, ...updates } : s));
@@ -247,8 +232,7 @@ export default function TimelineBar({
       const action = step.action || 'enter';
       const isManual = action === 'exit' || action === 'move' || action === 'teleport' || action === 'swap';
       // Don't delete tldraw shapes for Highlight/Mask/Pointer steps — they reference shared shapes (images)
-      const isOverlayStep = step.label === 'Highlight' || step.label === 'Mask' || step.label === 'Paint B&W' || step.label === 'Pointer';
-      if (!isManual && !isOverlayStep) {
+      if (!isManual && !isOverlayStep(step)) {
         const tldrawIds = step.shapeIds.filter(sid => sid.includes(':'));
         const rfIds = step.shapeIds.filter(sid => !sid.includes(':'));
         if (tldrawIds.length > 0) {
@@ -406,10 +390,11 @@ export default function TimelineBar({
     }
   }, []);
 
+  const isQueuedStep = useCallback((step: AnimationStep) => isBrushStep(step) || queuedRegionStepIds.has(step.id), [queuedRegionStepIds]);
   const groupSelectedCards = useCallback(() => {
     if (selectedCardIds.size < 2) return;
     const selectedSteps = steps.filter(s => selectedCardIds.has(s.id));
-    if (selectedSteps.length < 2) return;
+    if (selectedSteps.length < 2 || selectedSteps.some(isQueuedStep)) return;
     const mergedShapeIds = selectedSteps.flatMap(s => s.shapeIds);
     const firstStep = selectedSteps[0];
     const mergedStep: AnimationStep = {
@@ -426,7 +411,7 @@ export default function TimelineBar({
       .filter(s => !idsToRemove.has(s.id));
     onStepsChange(newSteps);
     setSelectedCardIds(new Set());
-  }, [selectedCardIds, steps, onStepsChange, onRegionsRepoint]);
+  }, [selectedCardIds, steps, onStepsChange, onRegionsRepoint, isQueuedStep]);
 
   const ungroupCard = useCallback((stepId: string) => {
     const step = steps.find(s => s.id === stepId);
@@ -616,23 +601,39 @@ export default function TimelineBar({
 
   useEffect(() => {
     if (!editor) return;
-    // Poll for page switch (tldraw doesn't expose a simple page-change event)
-    const interval = setInterval(() => {
+    const updatePage = () => {
       const pid = editor.getCurrentPageId() as string;
       setCurrentPageId(prev => prev !== pid ? pid : prev);
-    }, 200);
-    return () => clearInterval(interval);
+    };
+    updatePage();
+    return editor.store.listen(updatePage, { scope: 'session' });
   }, [editor]);
 
-  if (isLocked) return null;
-
   // ─── Filter steps to current page ──────────────────────────────────────
-  const currentPageSteps = steps.filter(s => {
+  const currentPageSteps = useMemo(() => steps.filter(s => {
     if ((s.pageId || 'page:page') !== currentPageId) return false;
     // In Main mode, hide steps whose primary shape is a helper
     if (!roughMode && helperShapeIds && s.shapeIds.length > 0 && helperShapeIds.has(s.shapeIds[0])) return false;
     return true;
-  });
+  }), [steps, currentPageId, roughMode, helperShapeIds]);
+  const stepIndexById = useMemo(() => new Map(steps.map((step, index) => [step.id, index])), [steps]);
+  const offsets = useMemo(() => Array.from({ length: currentPageSteps.length + 1 },
+    (_, index) => index * TIMELINE_CARD_WIDTH), [currentPageSteps.length]);
+  const track = useTimelineWindow(offsets, minimized || isLocked);
+
+  useEffect(() => {
+    const container = track.ref.current;
+    if (!container || !selectedShapeIds.length) return;
+    const index = currentPageSteps.findIndex(step => step.shapeIds.some(id => selectedShapeIds.includes(id)));
+    if (index === -1) return;
+    const left = TIMELINE_TRACK_PADDING + offsets[index];
+    const right = left + TIMELINE_CARD_WIDTH;
+    if (left < container.scrollLeft || right > container.scrollLeft + container.clientWidth) {
+      container.scrollTo({ left: (left + right - container.clientWidth) / 2, behavior: 'smooth' });
+    }
+  }, [currentPageSteps, offsets, selectedShapeIds, minimized, isLocked, track.ref]);
+
+  if (isLocked) return null;
   const pages = editor ? editor.getPages() : [];
   const currentPage = pages.find(p => (p.id as string) === currentPageId);
   const currentPageName = currentPage?.name || 'Page 1';
@@ -659,6 +660,8 @@ export default function TimelineBar({
           {selectedCardIds.size >= 2 && (
             <button
               onClick={groupSelectedCards}
+              disabled={steps.some(step => selectedCardIds.has(step.id) && isQueuedStep(step))}
+              title="Queued strokes use individual steps"
               className="flex items-center gap-1 text-[9px] text-emerald-400 hover:text-emerald-300 px-2 py-0.5 rounded border border-emerald-500/20 hover:bg-emerald-500/10"
             >
               Group ({selectedCardIds.size})
@@ -708,9 +711,10 @@ export default function TimelineBar({
       {/* Timeline track */}
       {!minimized && (
       <div
-        ref={scrollRef}
-        className="flex items-stretch gap-0 px-3 py-2 overflow-x-auto"
-        style={{ minHeight: 100, overscrollBehavior: 'contain' }}
+        ref={track.ref}
+        onScroll={track.updateWindow}
+        className="relative flex items-stretch gap-0 py-2 overflow-x-auto"
+        style={{ minHeight: 100, overscrollBehavior: 'contain', overflowAnchor: 'none', paddingInline: TIMELINE_TRACK_PADDING }}
       >
         {currentPageSteps.length === 0 ? (
           <div className="flex-1 flex items-center justify-center">
@@ -718,10 +722,12 @@ export default function TimelineBar({
           </div>
         ) : (
           <>
-            {currentPageSteps.map((step, pageLocalIndex) => {
+            <div aria-hidden className="shrink-0" style={{ width: track.before }} />
+            {currentPageSteps.slice(track.start, track.end).map((step, index) => {
+              const pageLocalIndex = track.start + index;
               const info = step.shapeIds.length === 0 
                 ? { icon: <Star className="w-3.5 h-3.5" />, label: step.label }
-                : (step.label === 'Highlight' || step.label === 'Paint B&W' || step.label === 'Mask' || step.label === 'Pointer')
+                : isOverlayStep(step)
                 ? { icon: <Star className="w-3.5 h-3.5" />, label: step.label }
                 : getShapeIcon(editor, step.shapeIds[0], diagramData);
               const extra = step.shapeIds.length > 1 ? `+${step.shapeIds.length - 1}` : '';
@@ -735,7 +741,7 @@ export default function TimelineBar({
               const isMoveMenuOpen = moveMenuStepId === step.id;
               const isPreloaded = step.animation === 'none' && (step.action || 'enter') === 'enter';
               // Find the global index for data-timeline-index (used by auto-scroll)
-              const globalIndex = steps.findIndex(s => s.id === step.id);
+              const globalIndex = stepIndexById.get(step.id) ?? -1;
 
               const isStepHighlighted = highlightedStepId === step.id;
 
@@ -749,7 +755,8 @@ export default function TimelineBar({
                       if (moveMenuStepId && moveMenuStepId !== step.id) setMoveMenuStepId(null);
                       onStepHighlight?.(highlightedStepId === step.id ? null : step.id);
                     }}
-                    className={`flex-shrink-0 w-44 rounded-lg border flex flex-col overflow-hidden transition-all cursor-pointer mx-1 ${
+                    style={{ width: TIMELINE_CARD_WIDTH - 8, marginInline: 4 }}
+                    className={`flex-shrink-0 rounded-lg border flex flex-col overflow-hidden transition-all cursor-pointer ${
                       isStepHighlighted
                         ? 'border-cyan-400/60 bg-cyan-500/10 ring-1 ring-cyan-400/40 shadow-[0_0_12px_rgba(6,182,212,0.2)]'
                         : selectedCardIds.has(step.id)
@@ -791,7 +798,9 @@ export default function TimelineBar({
                     {/* Controls */}
                     <div className="px-2 py-1.5 flex flex-col gap-1.5 flex-1">
                       {/* Animation/Action dropdown */}
-                      {isManualCard ? (
+                      {isQueuedStep(step) ? (
+                        <span className="text-[9px] text-slate-400">{isGlowStepLabel(step.label) ? 'Light sweep' : step.label === BRUSH_HIGHLIGHT_LABEL ? 'Highlight reveal' : 'Swipe reveal'}</span>
+                      ) : isManualCard ? (
                         <select
                           value={action}
                           onChange={(e) => updateStep(step.id, { action: e.target.value as StepAction })}
@@ -926,8 +935,7 @@ export default function TimelineBar({
                     {roughMode && hasCamera && (() => {
                       // Default: previous camera lock's audioStartTime (global order, across pages)
                       const prevCameraTime = (() => {
-                        const gi = steps.findIndex(s => s.id === step.id);
-                        for (let i = gi - 1; i >= 0; i--) {
+                        for (let i = globalIndex - 1; i >= 0; i--) {
                           if (steps[i].cameraPosition && steps[i].audioStartTime != null) {
                             return steps[i].audioStartTime!;
                           }
@@ -1079,7 +1087,7 @@ export default function TimelineBar({
                           <MoveHorizontal className="w-2.5 h-2.5" />
                         </button>
                       </div>
-                      <button onClick={(e) => { e.stopPropagation(); removeStep(step.id); }} className="p-0.5 rounded hover:bg-red-500/10">
+                      <button onClick={(e) => { e.stopPropagation(); removeStep(step.id); }} aria-label="Delete timeline step" className="p-0.5 rounded hover:bg-red-500/10">
                         <Trash2 className="w-3 h-3 text-red-400/60 hover:text-red-400" />
                       </button>
                     </div>
@@ -1139,6 +1147,7 @@ export default function TimelineBar({
                 </div>
               );
             })}
+            <div aria-hidden className="shrink-0" style={{ width: track.after }} />
           </>
         )}
       </div>

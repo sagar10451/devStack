@@ -2,6 +2,10 @@ import type { AnimationStep, LessonCanvasData } from '../types.ts';
 import { computeTimedEntries } from '../audioTimingUtils.ts';
 import { SWIPE_GLOW_SECONDS } from '../swipeReveal.ts';
 import { introDuration } from '../intro/playback.ts';
+import { BRUSH_HIGHLIGHT_LABEL, BRUSH_HIGHLIGHT_SECONDS } from '../brushMask.ts';
+import { getPendingQueueMessage, getPendingQueueRegions } from '../regionQueue.ts';
+import { GLOW_SECONDS, GLOW_STEP_LABEL, getGlowLoopPath, normalizeGlowStep } from '../glowRegion.ts';
+import { isOverlayStep } from '../stepVisibility.ts';
 type SceneCamera = { x: number; y: number; z: number };
 
 export const VIDEO = { width: 1920, height: 1080, fps: 30 } as const;
@@ -45,8 +49,7 @@ export interface VideoOptions {
 export interface VideoPayload {
   lesson: LessonCanvasData; siteId: string; options: VideoOptions;
 }
-const overlayLabels = new Set(['Highlight', 'Mask', 'Paint B&W', 'Pointer']);
-export const isOverlayStep = (step: AnimationStep) => overlayLabels.has(step.label);
+export { isOverlayStep };
 
 export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0, tailSeconds = 1): VideoTimeline {
   if (!lesson.sceneLayout) throw new Error('Enable 16:9 Scene before exporting.');
@@ -56,7 +59,8 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
     .sort((a, b) => (a.index || '') < (b.index || '') ? -1 : (a.index || '') > (b.index || '') ? 1 : 0).map(r => r.id);
   const pages = allPages.filter(id => !excluded.has(id));
   if (!pages.length) throw new Error('There are no included pages to export.');
-  const steps = pages.flatMap(pageId => lesson.animationSteps.filter(s => (s.pageId || allPages[0]) === pageId).map(s => s.pageId ? s : { ...s, pageId: allPages[0] }));
+  const steps = pages.flatMap(pageId => lesson.animationSteps.filter(s => (s.pageId || allPages[0]) === pageId)
+    .map(s => normalizeGlowStep(s.pageId ? s : { ...s, pageId: allPages[0] })));
   const timings = lesson.globalAudioDurations || {};
   for (const [key, value] of Object.entries(timings)) {
     if (!Number.isFinite(value) || value < 0) throw new Error(`Invalid timeline duration: ${key}`);
@@ -85,12 +89,15 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
   for (const event of events) {
     end = Math.max(end, event.start + event.step.duration / 1000);
     if (event.step.introEffect) end = Math.max(end, event.start + introDuration(event.step));
+    if (event.step.label === BRUSH_HIGHLIGHT_LABEL) end = Math.max(end, event.start + BRUSH_HIGHLIGHT_SECONDS + 1 / VIDEO.fps);
     if (event.step.audio && !event.step.audio.loop) end = Math.max(end, event.start + event.step.audio.endTime - event.step.audio.startTime);
   }
   for (const region of lesson.highlightRegions || []) {
-    if (region.type !== 'mask' || region.revealType !== 'swipe' || (region.path?.length || 0) < 3 || !pages.includes(region.pageId)) continue;
+    if ((region.path?.length ?? 0) < 3 || !pages.includes(region.pageId)) continue;
     const event = events.find(event => event.step.id === region.stepId);
-    if (event) end = Math.max(end, event.start + SWIPE_GLOW_SECONDS);
+    if (!event) continue;
+    if (region.type === 'glow') end = Math.max(end, event.start + GLOW_SECONDS + 1 / VIDEO.fps);
+    if (region.type === 'mask' && region.revealType === 'swipe') end = Math.max(end, event.start + SWIPE_GLOW_SECONDS);
   }
   for (const [pageId, strokes] of Object.entries(lesson.laserStrokes || {})) {
     if (!pages.includes(pageId)) continue;
@@ -196,6 +203,10 @@ export function shapeStateAt(timeline: VideoTimeline, id: string, time: number):
 
 // Fail explicitly for features that don't yet have a faithful frame-based implementation.
 export function videoPreflight(lesson: LessonCanvasData): string[] {
+  const pendingRegions = getPendingQueueRegions(lesson.highlightRegions ?? [], lesson.animationSteps);
+  if (pendingRegions.length) {
+    return [getPendingQueueMessage(pendingRegions)];
+  }
   const errors: string[] = [];
   let records: SnapshotRecord[], timeline: VideoTimeline;
   try {
@@ -232,7 +243,8 @@ export function videoPreflight(lesson: LessonCanvasData): string[] {
     if (!timeline.pages.includes(region.pageId)) continue;
     if (!eventIds.has(region.stepId) || !validIds.has(region.imageShapeId)) errors.push('A highlight/mask is missing its image or timeline step.');
     if (![region.x, region.y, region.w, region.h].every(Number.isFinite) || region.w <= 0 || region.h <= 0) errors.push('A highlight/mask has invalid dimensions.');
-    if (region.path?.some(point => ![point.x, point.y].every(Number.isFinite))) errors.push('A freehand mask has invalid path points.');
+    if (region.path?.some(point => ![point.x, point.y].every(Number.isFinite))) errors.push('A freehand region has invalid path points.');
+    if (region.type === 'glow' && !getGlowLoopPath(region.path ?? [])) errors.push(`A ${GLOW_STEP_LABEL} stroke needs a valid loop.`);
   }
   for (const arrow of lesson.pointerArrows || []) {
     if (timeline.pages.includes(arrow.pageId) && (!eventIds.has(arrow.stepId) || ![arrow.x, arrow.y, arrow.rotation, arrow.keepDuration].every(Number.isFinite))) errors.push('A pointer arrow has invalid timing or geometry.');

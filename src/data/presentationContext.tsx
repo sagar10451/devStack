@@ -1,10 +1,11 @@
-import { createContext, useContext, useState, useCallback, useEffect } from 'react';
+import { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react';
 
 type PresentationTool = 'pointer' | 'laser';
 
 interface PresentationContextValue {
   isPresenting: boolean;
   togglePresentation: () => void;
+  registerPresentationGuard: (guard: () => boolean) => () => void;
   presentationTool: PresentationTool;
   setPresentationTool: (tool: PresentationTool) => void;
 }
@@ -12,6 +13,7 @@ interface PresentationContextValue {
 const PresentationContext = createContext<PresentationContextValue>({
   isPresenting: false,
   togglePresentation: () => {},
+  registerPresentationGuard: () => () => {},
   presentationTool: 'pointer',
   setPresentationTool: () => {},
 });
@@ -19,9 +21,15 @@ const PresentationContext = createContext<PresentationContextValue>({
 export function PresentationProvider({ children }: { children: React.ReactNode }) {
   const [isPresenting, setIsPresenting] = useState(false);
   const [presentationTool, setPresentationTool] = useState<PresentationTool>('pointer');
+  const guards = useRef(new Set<() => boolean>());
+  const registerPresentationGuard = useCallback((guard: () => boolean) => {
+    guards.current.add(guard);
+    return () => { guards.current.delete(guard); };
+  }, []);
 
   const togglePresentation = useCallback(() => {
     if (!isPresenting) {
+      if ([...guards.current].some(guard => !guard())) return;
       document.documentElement.requestFullscreen().then(() => {
         setIsPresenting(true);
         setPresentationTool('pointer');
@@ -60,7 +68,7 @@ export function PresentationProvider({ children }: { children: React.ReactNode }
   }, [isPresenting, presentationTool]);
 
   return (
-    <PresentationContext.Provider value={{ isPresenting, togglePresentation, presentationTool, setPresentationTool }}>
+    <PresentationContext.Provider value={{ isPresenting, togglePresentation, registerPresentationGuard, presentationTool, setPresentationTool }}>
       {children}
     </PresentationContext.Provider>
   );

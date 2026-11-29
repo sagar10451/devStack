@@ -2,9 +2,10 @@ import type { AnimationStep } from '../types.ts';
 import { SWIPE_SECONDS } from '../swipeReveal.ts';
 
 export const INTRO_ELECTRIC_SECONDS = .9;
+export const INTRO_SHEEN_VOLUME = .5;
 export const INTRO_REVEAL_SECONDS = SWIPE_SECONDS;
 export const INTRO_TYPE = 'intro-scene';
-export const INTRO_LOGO_URL = '/intro/channel-banner.png';
+export const INTRO_CHANNEL_NAME = 'The Revision League';
 export interface IntroPlayback { locked: boolean; elapsed: Record<string, number> }
 export const INTRO_EDITING: IntroPlayback = { locked: false, elapsed: {} };
 export function introDuration(step: AnimationStep) {

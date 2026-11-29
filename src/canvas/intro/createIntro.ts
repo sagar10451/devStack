@@ -1,7 +1,8 @@
 import { createShapeId, getIndexBelow, PageRecordType, type Editor } from 'tldraw';
 import type { AnimationStep } from '../types';
 import { INTRO_ELECTRIC_SECONDS } from './playback';
-import type { IntroShape } from './IntroShape';
+import { INTRO_CHAPTER_WIDTH, type IntroShape } from './IntroShape';
+import { SCENE } from '../sceneLayout';
 import type { SubTopicLabel } from '../types';
 
 export function introStepsForPage(editor: Editor, pageId: string): AnimationStep[] {
@@ -30,6 +31,7 @@ export function prepareIntroPage(editor: Editor, steps: AnimationStep[], title: 
   const existing = pages.find(page => page.meta.introPage === true);
   const first = pages[0];
   const pageId = existing?.id ?? PageRecordType.createId();
+  const chapterX = (SCENE.width - INTRO_CHAPTER_WIDTH) / 2;
   if (!existing) {
     editor.createPage({ id: pageId, name: 'Intro', index: getIndexBelow(first.index), meta: { introPage: true } });
     if (!editor.getPage(pageId)) return null;
@@ -42,10 +44,19 @@ export function prepareIntroPage(editor: Editor, steps: AnimationStep[], title: 
     editor.createShapes<IntroShape>([
       { id: createShapeId(), type: 'intro-scene', parentId: pageId, x: 0, y: 0, isLocked: true, props: { w: 1600, h: 900, role: 'background', text: '', effectStepId: '' }, meta: { isIntroDecoration: true } },
       { id: logoId, type: 'intro-scene', parentId: pageId, x: 100, y: 25, isLocked: true, props: { w: 1400, h: 1400 * 195 / 1140, role: 'logo', text: '', effectStepId: `intro-electric-${logoId}` } },
-      { id: titleId, type: 'intro-scene', parentId: pageId, x: 200, y: 295, props: { w: 1200, h: 150, role: 'chapter', text: title || 'Chapter name', effectStepId: `intro-title-${titleId}` } },
+      { id: titleId, type: 'intro-scene', parentId: pageId, x: chapterX, y: 295, props: { w: INTRO_CHAPTER_WIDTH, h: 150, role: 'chapter', text: title || 'Chapter name', effectStepId: `intro-title-${titleId}` } },
     ]);
   } else if (existing.id !== first.id) {
     editor.updatePage({ id: pageId, index: getIndexBelow(first.index) });
+  }
+  if (existing) {
+    for (const id of editor.getPageShapeIds(pageId)) {
+      const shape = editor.getShape<IntroShape>(id);
+      if (shape?.type === 'intro-scene' && shape.props.role === 'chapter' &&
+        shape.parentId === pageId && shape.x === 200 && shape.props.w === 1200 && !shape.rotation) {
+        editor.updateShape<IntroShape>({ id, type: 'intro-scene', x: chapterX, props: { w: INTRO_CHAPTER_WIDTH } });
+      }
+    }
   }
   if (editor.getPages().length === 1) editor.createPage({ name: 'Page 2' });
   if (existing?.id === first.id) return { pageId, created: false, steps };

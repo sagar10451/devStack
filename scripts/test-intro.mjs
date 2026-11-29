@@ -50,15 +50,37 @@ try {
   assert.equal(first.shapes.filter(shape => shape.type === 'intro-scene').length, 3);
   const introPage = first.pages[0].id;
   const chapter = first.shapes.find(shape => shape.props.role === 'chapter');
+  assert.deepEqual({ x: chapter.x, width: chapter.props.w }, { x: 80, width: 1440 });
   await page.waitForFunction(() => window.__introEditor.getIsReadonly());
   await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
   await page.waitForFunction(id => window.__introEditor.getCurrentPageId() === id, {}, first.pages[1].id);
   assert.equal(await page.$('[data-tool="intro"]'), null, 'the intro requires no toolbar action');
   await page.evaluate(id => window.__introEditor.setCurrentPage(id), introPage);
   await page.waitForSelector('[data-intro-logo]');
-  await page.evaluate(id => window.__introEditor.setEditingShape(id), chapter.id);
-  await page.locator('[aria-label="Intro chapter name"]').fill('The Rise of Nationalism in Europe');
-  await page.evaluate(() => window.__introEditor.setEditingShape(null));
+  const editChapter = async value => {
+    await page.evaluate(id => window.__introEditor.setEditingShape(id), chapter.id);
+    const input = '[aria-label="Intro chapter name"]';
+    await page.waitForSelector(input);
+    await page.$eval(input, (element, title) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, title);
+      element.dispatchEvent(new InputEvent('input', { bubbles: true, data: title }));
+    }, value);
+    await page.waitForFunction((id, title) => window.__introEditor.getShape(id).props.text === title, {}, chapter.id, value);
+    await page.evaluate(() => window.__introEditor.setEditingShape(null));
+    await page.waitForFunction(title => document.querySelector('[data-intro-chapter] span')?.textContent === title, {}, value);
+  };
+  await editChapter('The Rise of Nationalism in Europe');
+  const shortSize = await page.$eval('[data-intro-chapter] span', span => parseFloat(getComputedStyle(span).fontSize));
+  await editChapter('From the French Revolution to the Unification of Italy and Germany and the Rise of Nationalism Across Nineteenth-Century Europe');
+  const longTitle = await page.$eval('[data-intro-chapter] span', span => {
+    const range = document.createRange();
+    range.selectNodeContents(span);
+    const bounds = range.getBoundingClientRect();
+    const card = span.closest('[data-intro-chapter]').getBoundingClientRect();
+    return { size: parseFloat(getComputedStyle(span).fontSize), lines: range.getClientRects().length, inside: bounds.left > card.left && bounds.right < card.right };
+  });
+  assert.ok(longTitle.size < shortSize && longTitle.lines === 1 && longTitle.inside, JSON.stringify(longTitle));
+  await editChapter('The Rise of Nationalism in Europe');
   await page.evaluate(() => window.__introEditor.createShapes([{ id: 'shape:intro-png-test', type: 'image', x: 260, y: 500, props: { assetId: 'asset:red', w: 300, h: 168.75 } }]));
   await new Promise(resolve => setTimeout(resolve, 500));
   await page.click('[data-tool="save"]');
@@ -80,7 +102,7 @@ try {
   try { await page.waitForSelector('[data-intro-electricity]', { timeout: 5000 }); }
   catch (error) { console.log(await page.evaluate(() => ({ logo: document.querySelector('[data-intro-logo]')?.outerHTML.slice(0, 300), counter: document.querySelector('[data-tool="nextstep"]')?.parentElement.textContent }))); throw error; }
   await page.screenshot({ path: join(directory, 'intro-electricity.png') });
-  assert.equal(await page.$eval('[data-intro-highlight]', element => Number(element.dataset.progress)), 0, 'chapter highlight waits for its own step');
+  assert.equal(await page.$('[data-intro-highlight]'), null, 'chapter highlight waits for its own step');
   assert.equal(await page.$eval('[data-intro-chapter] > div', element => getComputedStyle(element).clipPath), 'none', 'chapter text stays visible before its highlight');
   await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
   await page.waitForFunction(() => Number(document.querySelector('[data-intro-highlight]')?.dataset.progress) === 1);
@@ -92,6 +114,8 @@ try {
 
   const reordered = structuredClone(saved);
   const records = reordered.snapshot.document.store;
+  records[chapter.id].x = 200;
+  records[chapter.id].props.w = 1200;
   [records[introPage].index, records[first.pages[1].id].index] = [records[first.pages[1].id].index, records[introPage].index];
   await page.goto(`${base}/__intro-test`, { waitUntil: 'domcontentloaded' });
   await page.evaluate(async lesson => {
@@ -101,6 +125,10 @@ try {
   await page.waitForSelector('[data-intro-logo]');
   assert.deepEqual(await page.evaluate(() => window.__introEditor.getPages().map(p => p.id)), first.pages.map(p => p.id), 'reopening keeps the same intro and page order');
   assert.equal(await page.evaluate(id => window.__introEditor.getShape(id).props.text, chapter.id), 'The Rise of Nationalism in Europe');
+  assert.deepEqual(await page.evaluate(id => {
+    const card = window.__introEditor.getShape(id);
+    return { x: card.x, width: card.props.w };
+  }, chapter.id), { x: 80, width: 1440 }, 'old default chapter cards widen on reopen');
 
   await page.goto(`${base}/__intro-test`, { waitUntil: 'domcontentloaded' });
   await page.evaluate(async () => {
