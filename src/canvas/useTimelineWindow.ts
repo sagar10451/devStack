@@ -4,9 +4,10 @@ export const TIMELINE_CARD_WIDTH = 184;
 export const TIMELINE_SEPARATOR_WIDTH = 15;
 export const TIMELINE_TRACK_PADDING = 12;
 const OVERSCAN = TIMELINE_CARD_WIDTH * 3;
+export type TimelineRevealRequest = { stepId: string };
 
 // offsets includes the end of the final card as its last entry.
-export function useTimelineWindow(offsets: number[], minimized: boolean) {
+export function useTimelineWindow(offsets: number[], minimized: boolean, revealIndex = -1, revealRequest?: TimelineRevealRequest | null) {
   const ref = useRef<HTMLDivElement>(null);
   const [window, setWindow] = useState({ start: 0, end: 16 });
   const updateWindow = useCallback(() => {
@@ -30,6 +31,16 @@ export function useTimelineWindow(offsets: number[], minimized: boolean) {
     observer.observe(track);
     return () => observer.disconnect();
   }, [minimized, updateWindow]);
+
+  useLayoutEffect(() => {
+    const track = ref.current;
+    if (!track || minimized || !revealRequest || revealIndex < 0 || revealIndex >= offsets.length - 1) return;
+    const left = TIMELINE_TRACK_PADDING + offsets[revealIndex];
+    const right = TIMELINE_TRACK_PADDING + offsets[revealIndex + 1];
+    if (left >= track.scrollLeft && right <= track.scrollLeft + track.clientWidth) return;
+    track.scrollLeft = (left + right - track.clientWidth) / 2;
+    updateWindow();
+  }, [minimized, offsets, revealIndex, revealRequest, updateWindow]);
 
   const count = offsets.length - 1;
   const start = Math.min(window.start, count);

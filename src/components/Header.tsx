@@ -207,9 +207,9 @@ export default function Header({ searchQuery, onSearchChange }: HeaderProps) {
               </section>
               <section>
                 <h3 className="font-semibold text-gray-200 mb-1">Present Mode</h3>
-                <p>Click "Present" button → fullscreen + lock button auto-hidden.</p>
+                <p>On a locked lesson, click Present beside Locked to enter fullscreen.</p>
                 <p>Laser pointer: red dot cursor on canvas, click+drag to draw temporary red strokes that fade after 1.2s.</p>
-                <p>Header stays visible for navigation. Present/About buttons hide. Esc to exit.</p>
+                <p>Press Esc to return to the lesson toolbar.</p>
               </section>
               <section>
                 <h3 className="font-semibold text-gray-200 mb-1">Production (Vercel Deploy)</h3>

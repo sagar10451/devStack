@@ -10,16 +10,28 @@
 import type { Plugin } from 'vite';
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'fs';
 import { rm } from 'node:fs/promises';
-import { join } from 'path';
+import { isAbsolute, join, relative, resolve } from 'path';
 import { execSync } from 'child_process';
 import { toolbarPreferencesMiddleware } from './server/toolbarPreferences.ts';
-import { readCanvasSnapshot, saveCanvasSnapshot } from './server/canvasSnapshots.ts';
+import { canvasRecoveryPath, listCanvasRecoveries, readCanvasSnapshot, restoreCanvasRecovery, saveCanvasSnapshot } from './server/canvasSnapshots.ts';
 import { CANVAS_REVISION_HEADER } from './src/canvas/canvasSnapshot.ts';
 
 export function canvasApiPlugin(): Plugin {
   return {
     name: 'canvas-api',
     configureServer(server) {
+      const canvasRoot = resolve(process.cwd(), 'data', 'canvases');
+      const canvasPath = (siteId: unknown, topicSlug: unknown, subtopicSlug: unknown) => {
+        if (typeof siteId !== 'string' || typeof topicSlug !== 'string' || typeof subtopicSlug !== 'string' || !subtopicSlug) {
+          throw new Error('Invalid canvas path.');
+        }
+        const path = resolve(canvasRoot, siteId, topicSlug, `${subtopicSlug}.json`);
+        const fromRoot = relative(canvasRoot, path);
+        if (!fromRoot || isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith('../') || fromRoot.startsWith('..\\')) {
+          throw new Error('Invalid canvas path.');
+        }
+        return path;
+      };
       // Finish saves and resets in request order. Readers see the old snapshot
       // or the new one because a completed write is published with rename.
       let canvasWriteQueue = Promise.resolve();
@@ -182,20 +194,34 @@ export function canvasApiPlugin(): Plugin {
         req.on('data', (chunk: string) => { body += chunk; });
         req.on('end', async () => {
           try {
-            const { siteId, topicSlug, subtopicSlug, data, expectedRevision } = JSON.parse(body);
-            const dir = join(process.cwd(), 'data', 'canvases', siteId, topicSlug);
-            const filePath = join(dir, `${subtopicSlug}.json`);
-            const revision = await queueCanvasWrite(() => saveCanvasSnapshot(filePath, data, expectedRevision));
+            const { siteId, topicSlug, subtopicSlug, data, expectedRevision, draftId, conflictDraftId, recoveryAudio } = JSON.parse(body);
+            const filePath = canvasPath(siteId, topicSlug, subtopicSlug);
+            const target = draftId === undefined ? filePath : canvasRecoveryPath(filePath, draftId);
+            const recovery = conflictDraftId === undefined ? undefined : canvasRecoveryPath(filePath, conflictDraftId);
+            const result = await queueCanvasWrite(async () => {
+              const revision = await saveCanvasSnapshot(target, data, expectedRevision);
+              if (revision || !recovery) return { revision };
+              if (Array.isArray(recoveryAudio)) {
+                const clips = new Map(recoveryAudio);
+                for (const step of data.animationSteps) {
+                  const clip = clips.get(step.id);
+                  if (step.audio && typeof clip === 'string') step.audio.data = clip;
+                }
+              }
+              const draftRevision = await saveCanvasSnapshot(recovery, data, null);
+              if (!draftRevision) throw new Error('Could not create a separate recovery draft.');
+              return { revision, recoveryId: conflictDraftId, draftRevision, savedRevision: (await readCanvasSnapshot(filePath))?.revision ?? null };
+            });
             res.setHeader('Content-Type', 'application/json');
             res.setHeader('Access-Control-Allow-Origin', '*');
-            if (!revision) {
+            if (!result.revision) {
               console.warn(`[canvas-api] Rejected stale canvas save: ${filePath}`);
               res.statusCode = 409;
-              res.end(JSON.stringify({ success: false, error: 'The saved canvas has changed. Reopen the latest copy before saving.' }));
+              res.end(JSON.stringify({ success: false, ...result }));
               return;
             }
             console.log(`[canvas-api] Saved canvas: ${filePath} (${Math.round(body.length / 1024)}KB)`);
-            res.setHeader(CANVAS_REVISION_HEADER, revision);
+            res.setHeader(CANVAS_REVISION_HEADER, result.revision);
             res.end(JSON.stringify({ success: true }));
           } catch (err: any) {
             console.error(`[canvas-api] Save error:`, err.message);
@@ -206,9 +232,39 @@ export function canvasApiPlugin(): Plugin {
         });
       });
 
+      server.middlewares.use('/__canvas-recovery', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Cache-Control', 'no-store');
+        try {
+          const params = new URL(req.url || '', 'http://localhost').searchParams;
+          const path = canvasPath(params.get('siteId'), params.get('topicSlug'), params.get('subtopicSlug'));
+          const id = params.get('id');
+          if (req.method === 'GET') {
+            if (!id) { res.end(JSON.stringify(await listCanvasRecoveries(path))); return; }
+            const draft = await readCanvasSnapshot(canvasRecoveryPath(path, id));
+            if (!draft) { res.statusCode = 404; res.end('null'); return; }
+            res.setHeader(CANVAS_REVISION_HEADER, draft.revision);
+            res.end(draft.contents);
+            return;
+          }
+          if (req.method !== 'POST' || !id) { res.statusCode = 405; res.end('null'); return; }
+          req.setEncoding('utf8');
+          let body = '';
+          for await (const chunk of req) body += chunk;
+          const { expectedRevision, expectedDraftRevision } = JSON.parse(body);
+          const revision = await queueCanvasWrite(() => restoreCanvasRecovery(path, id, expectedRevision, expectedDraftRevision));
+          if (!revision) { res.statusCode = 409; res.end('null'); return; }
+          res.setHeader(CANVAS_REVISION_HEADER, revision);
+          res.end(JSON.stringify({ success: true }));
+        } catch (error) {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ error: (error as Error).message }));
+        }
+      });
+
       // GET /__load-canvas?siteId=...&topicSlug=...&subtopicSlug=...
       server.middlewares.use('/__load-canvas', async (req, res) => {
-        if (req.method !== 'GET') { res.statusCode = 405; res.end('Method not allowed'); return; }
+        if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('Method not allowed'); return; }
         try {
           const url = new URL(req.url || '', 'http://localhost');
           const siteId = url.searchParams.get('siteId') || '';
@@ -220,7 +276,7 @@ export function canvasApiPlugin(): Plugin {
           res.setHeader('Access-Control-Allow-Origin', '*');
           res.setHeader('Cache-Control', 'no-store');
           if (snapshot) res.setHeader(CANVAS_REVISION_HEADER, snapshot.revision);
-          res.end(snapshot?.contents ?? 'null');
+          res.end(req.method === 'HEAD' ? undefined : snapshot?.contents ?? 'null');
         } catch (err: any) {
           res.statusCode = 500;
           res.setHeader('Access-Control-Allow-Origin', '*');

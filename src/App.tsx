@@ -2,6 +2,8 @@ import { useState, lazy, Suspense } from 'react';
 const VideoRenderPage = lazy(() => import('./canvas/video/VideoRenderPage'));
 import { Routes, Route, Link } from 'react-router-dom';
 import { PortalProvider, usePortal } from './data/portalContext';
+import { findNodeByPath, isLeaf } from './data/contentTree';
+import { isLocalhost } from './data/siteConfig';
 import { PresentationProvider } from './data/presentationContext';
 import Header from './components/Header';
 import PortalPage from './pages/PortalPage';
@@ -51,16 +53,18 @@ function PortalPicker() {
 
 function AppContent() {
   const [searchQuery, setSearchQuery] = useState('');
-  const { site } = usePortal();
+  const { site, content, slugs } = usePortal();
 
   // No portal selected — show picker
   if (!site) {
     return <PortalPicker />;
   }
 
+  const node = isLocalhost ? findNodeByPath(content, slugs) : null;
+  const canvasLesson = node !== null && isLeaf(node);
   return (
-    <div className={`min-h-screen bg-[#0B0D0F] pt-[78px]`}>
-      <Header searchQuery={searchQuery} onSearchChange={setSearchQuery} />
+    <div className={`bg-[#0B0D0F] ${canvasLesson ? 'min-h-dvh' : 'min-h-screen pt-[78px]'}`}>
+      {!canvasLesson && <Header searchQuery={searchQuery} onSearchChange={setSearchQuery} />}
       <Routes>
         <Route path="/*" element={<PortalPage searchQuery={searchQuery} onSearchChange={setSearchQuery} />} />
       </Routes>

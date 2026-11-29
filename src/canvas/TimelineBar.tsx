@@ -7,32 +7,39 @@ import { getSceneCamera, setSceneCamera } from './sceneLayout';
  */
 
 import { useCallback, useRef, useState, useEffect, useMemo } from 'react';
-import { TIMELINE_CARD_WIDTH, TIMELINE_TRACK_PADDING, useTimelineWindow } from './useTimelineWindow';
+import { TIMELINE_CARD_WIDTH, TIMELINE_TRACK_PADDING, useTimelineWindow, type TimelineRevealRequest } from './useTimelineWindow';
 import { BRUSH_HIGHLIGHT_LABEL, isBrushStep } from './brushMask';
 import { isGlowStepLabel } from './glowRegion';
 import { isOverlayStep } from './stepVisibility';
+import { INTRO_CHAPTER_LABEL } from './intro/playback';
 import {
   Trash2, Camera, CameraOff, ChevronDown, ChevronUp, Plus, Eye, Volume2, VolumeX,
   Type, Square, ArrowRight, Image, Pencil, Circle, Triangle, Star, Minus,
-  GitBranch, Cable, MoveHorizontal, ChevronsLeft,
+  GitBranch, Cable, ChevronsLeft,
 } from 'lucide-react';
 import type { AnimationStep, AnimationType, StepAction } from './types';
 import type { Editor } from 'tldraw';
 import type { DiagramData } from './diagram/diagramTypes';
 import { getIconComponent } from './diagram/iconRegistry';
+import { TimelineCardMoveButton, TimelineCardMoveMenu } from './TimelineCardMove';
+import { isMainTimelineCard, type TimelineCardDestination } from './timelineCardOrder';
 
 interface TimelineBarProps {
   steps: AnimationStep[];
   onStepsChange: (steps: AnimationStep[]) => void;
+  onMoveCard: (id: string, destination: TimelineCardDestination) => void;
   onDeleteRfElements?: (ids: string[]) => void;
   editor: Editor | null;
   isLocked: boolean;
   diagramData?: DiagramData;
   selectedShapeIds?: string[];
   highlightedStepId?: string | null;
+  strokeRevealRequest?: TimelineRevealRequest | null;
   onStepHighlight?: (stepId: string | null) => void;
   onRegionsRepoint?: (removedStepIds: string[], survivingStepId: string) => void;
   queuedRegionStepIds: ReadonlySet<string>;
+  strokeStepIds: ReadonlySet<string>;
+  onDeleteStroke: (id: string) => boolean;
   fullyCollapsed?: boolean;
   onFullyCollapsedChange?: (v: boolean) => void;
   roughMode?: boolean;
@@ -191,6 +198,7 @@ export function getShapeIcon(editor: Editor | null, shapeId: string, diagramData
     case 'md-block': return { icon: <Square className={cls} />, label: 'Markdown' };
     case 'glow-notes': return { icon: <Square className={cls} />, label: 'Glow Notes' };
     case 'sticky-note': return { icon: <span className="text-[11px]">📌</span>, label: 'Sticky Note' };
+    case 'intro-scene': return { icon: <Square className={cls} />, label: shape.props.role === 'chapter' ? INTRO_CHAPTER_LABEL : 'Channel logo' };
     default: return { icon: <Square className={cls} />, label: shape.type };
   }
 }
@@ -198,15 +206,19 @@ export function getShapeIcon(editor: Editor | null, shapeId: string, diagramData
 export default function TimelineBar({
   steps,
   onStepsChange,
+  onMoveCard,
   onDeleteRfElements,
   editor,
   isLocked,
   diagramData,
   selectedShapeIds = [],
   highlightedStepId,
+  strokeRevealRequest,
   onStepHighlight,
   onRegionsRepoint,
   queuedRegionStepIds,
+  strokeStepIds,
+  onDeleteStroke,
   fullyCollapsed: _fullyCollapsed = false,
   onFullyCollapsedChange,
   roughMode = false,
@@ -219,8 +231,6 @@ export default function TimelineBar({
   const [selectedCardIds, setSelectedCardIds] = useState<Set<string>>(new Set());
   const [moveMenuStepId, setMoveMenuStepId] = useState<string | null>(null);
   const [audioPreviewStepId, setAudioPreviewStepId] = useState<string | null>(null);
-  const [moveInput, setMoveInput] = useState('');
-  const [moveMode, setMoveMode] = useState<'after' | 'before'>('after');
 
   const updateStep = useCallback((id: string, updates: Partial<AnimationStep>) => {
     onStepsChange(steps.map(s => s.id === id ? { ...s, ...updates } : s));
@@ -460,72 +470,6 @@ export default function TimelineBar({
     }
   }, [editor, steps, onStepsChange]);
 
-  // ─── Move operations (replace drag) ─────────────────────────────────────
-  const getPageBounds = useCallback((stepId: string): { pageId: string; pageStart: number; pageEnd: number } | null => {
-    const step = steps.find(s => s.id === stepId);
-    if (!step) return null;
-    const pid = step.pageId || 'page:page';
-    let pageStart = -1;
-    let pageEnd = -1;
-    for (let i = 0; i < steps.length; i++) {
-      if ((steps[i].pageId || 'page:page') === pid) {
-        if (pageStart === -1) pageStart = i;
-        pageEnd = i;
-      }
-    }
-    return pageStart >= 0 ? { pageId: pid, pageStart, pageEnd } : null;
-  }, [steps]);
-
-  const moveToStart = useCallback((stepId: string) => {
-    const bounds = getPageBounds(stepId);
-    if (!bounds) return;
-    const currentIndex = steps.findIndex(s => s.id === stepId);
-    if (currentIndex === bounds.pageStart) return; // already at start
-    const newSteps = [...steps];
-    const [moved] = newSteps.splice(currentIndex, 1);
-    newSteps.splice(bounds.pageStart, 0, moved);
-    onStepsChange(newSteps);
-    setMoveMenuStepId(null);
-  }, [steps, onStepsChange, getPageBounds]);
-
-  const moveToEnd = useCallback((stepId: string) => {
-    const bounds = getPageBounds(stepId);
-    if (!bounds) return;
-    const currentIndex = steps.findIndex(s => s.id === stepId);
-    if (currentIndex === bounds.pageEnd) return; // already at end
-    const newSteps = [...steps];
-    const [moved] = newSteps.splice(currentIndex, 1);
-    // After splice, pageEnd might shift by -1 if current was before pageEnd
-    const adjustedEnd = currentIndex < bounds.pageEnd ? bounds.pageEnd - 1 : bounds.pageEnd;
-    newSteps.splice(adjustedEnd + 1, 0, moved);
-    onStepsChange(newSteps);
-    setMoveMenuStepId(null);
-  }, [steps, onStepsChange, getPageBounds]);
-
-  const moveToPosition = useCallback((stepId: string, position: number, mode: 'after' | 'before') => {
-    const bounds = getPageBounds(stepId);
-    if (!bounds) return;
-    const currentIndex = steps.findIndex(s => s.id === stepId);
-    // position is 1-based within the page
-    const pageSteps = steps.filter(s => (s.pageId || 'page:page') === bounds.pageId);
-    if (position < 1 || position > pageSteps.length) return;
-    const currentPageLocalIndex = pageSteps.findIndex(s => s.id === stepId);
-    if (position === currentPageLocalIndex + 1) return; // same position
-
-    // Find the target step's global index
-    const targetStepId = pageSteps[position - 1].id;
-    const newSteps = [...steps];
-    const [moved] = newSteps.splice(currentIndex, 1);
-    // Recalculate target index after removal
-    let insertAt = newSteps.findIndex(s => s.id === targetStepId);
-    if (insertAt === -1) insertAt = 0;
-    if (mode === 'after') insertAt += 1;
-    newSteps.splice(insertAt, 0, moved);
-    onStepsChange(newSteps);
-    setMoveMenuStepId(null);
-    setMoveInput('');
-  }, [steps, onStepsChange, getPageBounds]);
-
   // Click card → select shapes on canvas and pan to show them
   const handleCardClick = useCallback((step: AnimationStep) => {
     if (!editor || isLocked) return;
@@ -613,17 +557,21 @@ export default function TimelineBar({
   const currentPageSteps = useMemo(() => steps.filter(s => {
     if ((s.pageId || 'page:page') !== currentPageId) return false;
     // In Main mode, hide steps whose primary shape is a helper
-    if (!roughMode && helperShapeIds && s.shapeIds.length > 0 && helperShapeIds.has(s.shapeIds[0])) return false;
-    return true;
+    return isMainTimelineCard(s, roughMode ? undefined : helperShapeIds);
   }), [steps, currentPageId, roughMode, helperShapeIds]);
   const stepIndexById = useMemo(() => new Map(steps.map((step, index) => [step.id, index])), [steps]);
   const offsets = useMemo(() => Array.from({ length: currentPageSteps.length + 1 },
     (_, index) => index * TIMELINE_CARD_WIDTH), [currentPageSteps.length]);
-  const track = useTimelineWindow(offsets, minimized || isLocked);
+  const revealIndex = strokeRevealRequest ? currentPageSteps.findIndex(step => step.id === strokeRevealRequest.stepId) : -1;
+  const track = useTimelineWindow(offsets, minimized || isLocked, revealIndex, strokeRevealRequest);
+
+  useEffect(() => {
+    if (strokeRevealRequest) setMinimized(false);
+  }, [strokeRevealRequest]);
 
   useEffect(() => {
     const container = track.ref.current;
-    if (!container || !selectedShapeIds.length) return;
+    if (!container || strokeRevealRequest || !selectedShapeIds.length) return;
     const index = currentPageSteps.findIndex(step => step.shapeIds.some(id => selectedShapeIds.includes(id)));
     if (index === -1) return;
     const left = TIMELINE_TRACK_PADDING + offsets[index];
@@ -631,7 +579,7 @@ export default function TimelineBar({
     if (left < container.scrollLeft || right > container.scrollLeft + container.clientWidth) {
       container.scrollTo({ left: (left + right - container.clientWidth) / 2, behavior: 'smooth' });
     }
-  }, [currentPageSteps, offsets, selectedShapeIds, minimized, isLocked, track.ref]);
+  }, [currentPageSteps, offsets, selectedShapeIds, minimized, isLocked, track.ref, strokeRevealRequest]);
 
   if (isLocked) return null;
   const pages = editor ? editor.getPages() : [];
@@ -746,7 +694,7 @@ export default function TimelineBar({
               const isStepHighlighted = highlightedStepId === step.id;
 
               return (
-                <div key={step.id} className="flex items-stretch" data-timeline-index={globalIndex}>
+                <div key={step.id} className="flex items-stretch" data-timeline-index={globalIndex} data-timeline-step={step.id} aria-current={isStepHighlighted || undefined}>
                   {/* Card */}
                   <div
                     onClick={(e) => {
@@ -1077,71 +1025,27 @@ export default function TimelineBar({
                             Ungroup
                           </button>
                         )}
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setMoveMenuStepId(isMoveMenuOpen ? null : step.id); setMoveInput(''); }}
-                          className={`flex items-center gap-0.5 text-[8px] px-1 py-0.5 rounded transition-all ${
-                            isMoveMenuOpen ? 'text-blue-300 bg-blue-500/15 border border-blue-500/30' : 'text-slate-500 hover:text-blue-300 hover:bg-[#12121f]'
-                          }`}
-                          title="Move card position"
-                        >
-                          <MoveHorizontal className="w-2.5 h-2.5" />
-                        </button>
+                        <TimelineCardMoveButton open={isMoveMenuOpen}
+                          onToggle={() => setMoveMenuStepId(isMoveMenuOpen ? null : step.id)} />
                       </div>
-                      <button onClick={(e) => { e.stopPropagation(); removeStep(step.id); }} aria-label="Delete timeline step" className="p-0.5 rounded hover:bg-red-500/10">
-                        <Trash2 className="w-3 h-3 text-red-400/60 hover:text-red-400" />
+                      <button type="button" onClick={event => {
+                        event.stopPropagation();
+                        if (isOverlayStep(step) && strokeStepIds.has(step.id)) {
+                          if (!onDeleteStroke(step.id)) return;
+                          if (audioPreviewStepId === step.id) stopAudioPreview();
+                          if (isMoveMenuOpen) setMoveMenuStepId(null);
+                        } else {
+                          removeStep(step.id);
+                        }
+                      }} aria-label={isOverlayStep(step) && strokeStepIds.has(step.id) ? 'Delete stroke' : 'Delete timeline step'}
+                        className="rounded p-0.5 text-red-400/60 hover:bg-red-500/10 hover:text-red-400">
+                        <Trash2 className="h-3 w-3" />
                       </button>
                     </div>
 
-                    {/* Move menu — dropdown below footer */}
                     {isMoveMenuOpen && (
-                      <div className="px-2 py-1.5 border-t border-blue-500/20 bg-[#0a0a14]/90 space-y-1" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()}>
-                        <div className="flex gap-1">
-                          <button
-                            onClick={() => moveToStart(step.id)}
-                            className="flex-1 text-[8px] px-1 py-1 rounded bg-[#12121f] text-slate-300 hover:text-blue-300 border border-[#2a2a4e] hover:border-blue-500/30"
-                          >
-                            ⇤ Start
-                          </button>
-                          <button
-                            onClick={() => moveToEnd(step.id)}
-                            className="flex-1 text-[8px] px-1 py-1 rounded bg-[#12121f] text-slate-300 hover:text-blue-300 border border-[#2a2a4e] hover:border-blue-500/30"
-                          >
-                            End ⇥
-                          </button>
-                        </div>
-                        <div className="flex gap-1 items-center">
-                          <select
-                            value={moveMode}
-                            onChange={(e) => setMoveMode(e.target.value as 'after' | 'before')}
-                            className="text-[8px] border border-[#2a2a4e] rounded px-0.5 py-1 bg-[#0d0d18] text-slate-300"
-                          >
-                            <option value="after">After #</option>
-                            <option value="before">Before #</option>
-                          </select>
-                          <input
-                            type="number"
-                            value={moveInput}
-                            onChange={(e) => setMoveInput(e.target.value)}
-                            placeholder="#"
-                            min={1}
-                            className="w-8 text-[8px] border border-[#2a2a4e] rounded px-0.5 py-1 text-center bg-[#0d0d18] text-slate-300"
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && moveInput) {
-                                moveToPosition(step.id, Number(moveInput), moveMode);
-                              }
-                            }}
-                          />
-                          <button
-                            onClick={() => {
-                              if (moveInput) moveToPosition(step.id, Number(moveInput), moveMode);
-                            }}
-                            disabled={!moveInput}
-                            className="text-[8px] px-1.5 py-1 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30 hover:bg-blue-500/30 disabled:opacity-40 disabled:cursor-not-allowed"
-                          >
-                            Go
-                          </button>
-                        </div>
-                      </div>
+                      <TimelineCardMoveMenu position={displayNum} count={currentPageSteps.length}
+                        onMove={destination => { onMoveCard(step.id, destination); setMoveMenuStepId(null); }} />
                     )}
                   </div>
                 </div>

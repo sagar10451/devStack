@@ -10,6 +10,7 @@ import { BRUSH_BW_LABEL, BRUSH_HIGHLIGHT_LABEL, BRUSH_HIGHLIGHT_SECONDS, getBrus
 import { GLOW_STEP_LABEL, getGlowLoopPath, lightSweepProgressAt } from '../src/canvas/glowRegion.ts';
 import { getPendingQueueRegions, PAINT_BW_NO_BLUR_LABEL, queuedRegionStep } from '../src/canvas/regionQueue.ts';
 import { getTimedRegionSound } from '../src/canvas/regionSounds.ts';
+import { moveTimelineCard } from '../src/canvas/timelineCardOrder.ts';
 
 function lesson(steps = []) {
   return {
@@ -26,6 +27,18 @@ function lesson(steps = []) {
 function step(id, patch = {}) {
   return { id, shapeIds: ['shape:a'], pageId: 'page:a', label: id, animation: 'appear', duration: 400, ...patch };
 }
+test('moving a card only reorders editable slots on its own page', () => {
+  const a = step('a'), b = step('b'), other = step('other', { pageId: 'page:b' });
+  const helper = step('helper', { shapeIds: ['shape:helper'] });
+  const steps = [a, other, helper, b];
+  const hidden = new Set(['shape:helper']);
+  assert.deepEqual(moveTimelineCard(steps, 'b', 'start', hidden), [b, other, helper, a]);
+  assert.deepEqual(moveTimelineCard(steps, 'a', { position: 2, mode: 'after' }, hidden), [b, other, helper, a]);
+  assert.equal(moveTimelineCard(steps, 'b', { position: 3, mode: 'after' }, hidden), undefined);
+  assert.equal(moveTimelineCard(steps, 'helper', 'end', hidden), undefined);
+  assert.equal(moveTimelineCard(steps, 'other', 'start', hidden), undefined);
+  assert.deepEqual(steps, [a, other, helper, b]);
+});
 test('frost stays hidden until its image appears and follows exits and rewinds', () => {
   const steps = [step('other', { shapeIds: ['shape:b'] }), step('image'), step('mask', { label: 'Paint B&W' }), step('exit', { action: 'exit' })];
   assert.equal(isShapeVisibleAtStep(steps, 'shape:a', -1), false, 'no floating frost on a blank locked canvas');
@@ -55,6 +68,21 @@ test('multiple guides use timeline cameras, never the guide selected during edit
   const expected = videoStateAt(timeline, 3.9);
   videoStateAt(timeline, 20); videoStateAt(timeline, 0);
   assert.deepEqual(videoStateAt(timeline, 3.9), expected);
+});
+test('highlights keep the image camera within a guide and can still switch guides', () => {
+  const imageCamera = { x: -42, y: -20, z: 1.08 };
+  const nextGuide = { x: -2000, y: 0, z: 1 };
+  const source = lesson([
+    step('image', { cameraPosition: imageCamera }),
+    step('highlight', { label: BRUSH_HIGHLIGHT_LABEL, cameraPosition: { ...imageCamera, y: -6 } }),
+    step('next-guide', { label: BRUSH_HIGHLIGHT_LABEL, cameraPosition: nextGuide }),
+  ]);
+  source.guideBordersMap = { 'page:a': [{ x: 0, y: 0 }, { x: 2000, y: 0 }] };
+  const timeline = compileVideoTimeline(source);
+  assert.equal(timeline.events[1].cameraPosition, undefined);
+  assert.deepEqual(videoStateAt(timeline, 4).camera, imageCamera);
+  assert.deepEqual(videoStateAt(timeline, 8).camera, nextGuide);
+  assert.equal(source.animationSteps[1].cameraPosition.y, -6, 'saved card cameras are preserved');
 });
 test('overlapping camera moves start from the prior move at the new event time', () => {
   const source = lesson([step('a', { cameraPosition: { x: 0, y: 0, z: 1 } }), step('b', { cameraPosition: { x: -100, y: 0, z: 1 } }), step('c', { cameraPosition: { x: -200, y: 0, z: 1 } })]);
@@ -136,13 +164,18 @@ test('all three drawing tools share the export queue and older saved loops keep 
   const timeline = compileVideoTimeline(source);
   assert.equal(shapeStateAt(timeline, 'shape:a', 0).animation, undefined);
 });
-test('timed sound cues distinguish no-blur masks, frosted masks and glow', () => {
+test('timed sound cues honor defaults and per-stroke overrides', () => {
   const path = [{ x: .1, y: .1 }, { x: .4, y: .1 }, { x: .4, y: .4 }];
   const mask = { type: 'mask', revealType: 'swipe', path };
   assert.equal(getTimedRegionSound({ ...mask, noBlur: true }).file, 'swipe2.mp3');
+  assert.equal(getTimedRegionSound({ ...mask, noBlur: true, soundEnabled: false }), undefined);
   assert.equal(getTimedRegionSound(mask).file, 'highlight_line.mp3');
   assert.equal(getTimedRegionSound({ type: 'glow', path }).file, 'short_reveal.mp3');
+  assert.equal(getTimedRegionSound({ type: 'glow', path, soundEnabled: false }), undefined);
   assert.equal(getTimedRegionSound({ type: 'glow', path: [] }), undefined);
+  const highlight = { type: 'highlight', path, brush: { points: path, radiusX: .02, radiusY: .02 } };
+  assert.equal(getTimedRegionSound(highlight), undefined);
+  assert.deepEqual(getTimedRegionSound({ ...highlight, soundEnabled: true }), { file: 'highlight_line.mp3', volume: .08 });
 });
 test('0.5 sec Glow sweeps across the loop and slows near the center', () => {
   const path = [{ x: 0, y: 0 }, { x: 1, y: 0 }, { x: 1, y: 1 }, { x: 0, y: 1 }];
@@ -302,31 +335,39 @@ test('audio timing gives merged Free S steps their own reveal phase even when th
 
 test('intro effects stay deterministic on backward seeks and disable static frame reuse until finished', () => {
   const source = lesson([
-    step('logo', { animation: 'none' }),
+    step('intro-logo-shape:a', { label: 'Channel logo', animation: 'none' }),
     step('electric', { animation: 'none', action: 'none', introEffect: 'electricity', duration: 2200 }),
     step('chapter', { animation: 'none', action: 'none', introEffect: 'chapter', duration: 800 }),
   ]);
-  source.globalAudioDurations = { logo: 0, electric: .4, chapter: .1 };
-  const timeline = compileVideoTimeline(source, 0, 0);
-  assert.ok(timeline.duration >= INTRO_ELECTRIC_SECONDS, 'short scheduling durations cannot truncate electricity');
-  assert.ok(introPlaybackAt(timeline.events, .2).elapsed.electric >= 0);
-  assert.ok(introPlaybackAt(timeline.events, .2).elapsed.chapter < 0, 'chapter has a separate reveal marker');
-  const expected = introPlaybackAt(timeline.events, .2);
-  introPlaybackAt(timeline.events, 10);
-  assert.deepEqual(introPlaybackAt(timeline.events, .2), expected);
+  source.snapshot.document.store['shape:a'] = { id: 'shape:a', typeName: 'shape', type: 'intro-scene', parentId: 'page:a', props: { role: 'logo', effectStepId: 'electric' } };
+  source.globalAudioDurations = { electric: 6, chapter: .1, __start_chapter: .5 };
+  const timeline = compileVideoTimeline(source, 2, 0);
+  assert.equal(timeline.narrationStart, 1.9, 'narration starts one second after the sheen');
+  assert.equal(timeline.duration, 3.9, 'the narration gets its full length after the opening');
+  assert.deepEqual(timeline.events.map(event => [event.step.id, event.start]), [['chapter', 2.4]]);
+  const playbackAt = time => introPlaybackAt(timeline.events, time, timeline.introLogoEffectId);
+  assert.equal(playbackAt(.2).elapsed.electric, .2);
+  assert.ok(playbackAt(2.3).elapsed.chapter < 0, 'the chapter marker uses narration time');
+  assert.equal(playbackAt(2.4).elapsed.chapter, 0);
+  const expected = playbackAt(.2);
+  playbackAt(10);
+  assert.deepEqual(playbackAt(.2), expected);
   const active = logoSheenStateAt(.6);
   assert.ok(active.visible && active.opacity > 0);
   assert.deepEqual(logoSheenStateAt(.6), active);
   assert.equal(logoSheenStateAt(-1).visible, false);
   assert.equal(logoSheenStateAt(INTRO_ELECTRIC_SECONDS).visible, false);
   assert.equal(reuseUntilFrame(createFramePlan(timeline), 18, false), 19);
+  assert.ok(reuseUntilFrame(createFramePlan(timeline), 36, false) > 37, 'the still logo frame can be reused during the hold');
+  source.excludedPages = ['page:a'];
+  assert.equal(compileVideoTimeline(source, 2, 0).narrationStart, 0);
 });
 
 test('adding an intro preserves the original first content page topic in Audio Sync', () => {
   const entries = computeTimedEntries({
-    steps: [step('electric', { pageId: 'page:intro', introEffect: 'electricity', action: 'none' }), step('lesson')],
+    steps: [step('chapter', { pageId: 'page:intro', introEffect: 'chapter', action: 'none' }), step('lesson')],
     pageIds: ['page:intro', 'page:a'], durations: {},
     pageTopicVisible: new Set(['page:a']), pageSubtitleVisible: new Set(), pageTopicModes: { 'page:a': 'animate' }, pageSubtitleModes: {},
   });
-  assert.deepEqual(entries.map(entry => entry.id), ['electric', '__topic__page:a', 'lesson']);
+  assert.deepEqual(entries.map(entry => entry.id), ['chapter', '__topic__page:a', 'lesson']);
 });

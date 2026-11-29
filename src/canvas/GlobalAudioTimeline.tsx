@@ -11,16 +11,19 @@ import type { AnimationStep } from './types';
 import type { Editor } from 'tldraw';
 import type { DiagramData } from './diagram/diagramTypes';
 import { getShapeIcon } from './TimelineBar';
-import { TIMELINE_CARD_WIDTH, TIMELINE_SEPARATOR_WIDTH, TIMELINE_TRACK_PADDING, useTimelineWindow } from './useTimelineWindow';
+import { TIMELINE_CARD_WIDTH, TIMELINE_SEPARATOR_WIDTH, TIMELINE_TRACK_PADDING, useTimelineWindow, type TimelineRevealRequest } from './useTimelineWindow';
 import { isOverlayStep } from './stepVisibility';
+import { AUTO_GAP, DEFAULT_DURATION } from './audioTimingUtils';
+import { INTRO_CHAPTER_LABEL } from './intro/playback';
+import { getAudioSyncPageLabel } from './audioSyncCanvas';
+import { TimelineCardMoveButton, TimelineCardMoveMenu } from './TimelineCardMove';
+import { isMainTimelineCard, type TimelineCardDestination } from './timelineCardOrder';
 
 const noPages: ReturnType<Editor['getPages']> = [];
 const PAGE_COLORS_HEX = [
   '#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#f43f5e', '#06b6d4', '#f97316', '#6366f1',
 ];
 
-const DEFAULT_DURATION = 3; // seconds — imported value kept for local use
-const AUTO_GAP = 0.5; // 500ms gap between cards — imported value kept for local use
 
 // A unified step: either a virtual topic/subtitle or a real element step
 type UnifiedStep = {
@@ -29,11 +32,16 @@ type UnifiedStep = {
   pageId: string;
   label: string;
   step?: AnimationStep;
+  move?: { position: number; count: number };
   isPreloaded: boolean;
 };
 
 interface GlobalAudioTimelineProps {
   steps: AnimationStep[];
+  onMoveCard: (id: string, destination: TimelineCardDestination) => void;
+  strokeStepIds: ReadonlySet<string>;
+  onDeleteStroke: (id: string) => boolean;
+  hiddenShapeIds?: ReadonlySet<string>;
   audioDurations: Record<string, number>;
   onDurationsChange: (durations: Record<string, number>) => void;
   audioFileUrl: string | null;
@@ -46,6 +54,11 @@ interface GlobalAudioTimelineProps {
   editor: Editor | null;
   diagramData?: DiagramData;
   selectedShapeIds: string[];
+  selectedCardId: string | null;
+  strokeRevealRequest?: TimelineRevealRequest | null;
+  onSelectCard: (id: string) => void;
+  targetPage?: { name: string; current: string | undefined; goTo: () => void };
+  docked?: boolean;
   pageTopicVisible: Set<string>;
   pageSubtitleVisible: Set<string>;
   pageTopics: Record<string, string>;
@@ -72,6 +85,10 @@ function formatShort(seconds: number): string {
 
 export default function GlobalAudioTimeline({
   steps,
+  onMoveCard,
+  strokeStepIds,
+  onDeleteStroke,
+  hiddenShapeIds,
   audioDurations,
   onDurationsChange,
   audioFileUrl,
@@ -84,6 +101,11 @@ export default function GlobalAudioTimeline({
   editor,
   diagramData,
   selectedShapeIds,
+  selectedCardId,
+  strokeRevealRequest,
+  onSelectCard,
+  targetPage,
+  docked,
   pageTopicVisible,
   pageSubtitleVisible,
   pageTopics,
@@ -94,6 +116,7 @@ export default function GlobalAudioTimeline({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [minimized, setMinimized] = useState(false);
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
+  const [moveMenuStepId, setMoveMenuStepId] = useState<string | null>(null);
 
   const pages = editor?.getPages() ?? noPages;
   const pageIds = useMemo(() => pages.map(p => p.id as string), [pages]);
@@ -138,6 +161,8 @@ export default function GlobalAudioTimeline({
 
       // Element steps
       const pageSteps = stepsByPage.get(pid) || [];
+      const moveCount = pageSteps.filter(step => isMainTimelineCard(step, hiddenShapeIds)).length;
+      let movePosition = 0;
       for (const step of pageSteps) {
         result.push({
           id: step.id,
@@ -145,12 +170,13 @@ export default function GlobalAudioTimeline({
           pageId: pid,
           label: step.label,
           step,
+          move: isMainTimelineCard(step, hiddenShapeIds) ? { position: ++movePosition, count: moveCount } : undefined,
           isPreloaded: step.animation === 'none' && (step.action || 'enter') === 'enter',
         });
       }
     }
     return result;
-  }, [steps, pageIds, pageTopicVisible, pageSubtitleVisible, pageTopics, pageSubtitles, pageTopicModes, pageSubtitleModes]);
+  }, [steps, hiddenShapeIds, pageIds, pageTopicVisible, pageSubtitleVisible, pageTopics, pageSubtitles, pageTopicModes, pageSubtitleModes]);
   const offsets = useMemo(() => {
     const positions = [0];
     unifiedSteps.forEach((step, index) => {
@@ -159,7 +185,12 @@ export default function GlobalAudioTimeline({
     });
     return positions;
   }, [unifiedSteps]);
-  const track = useTimelineWindow(offsets, minimized);
+  const revealIndex = strokeRevealRequest ? unifiedSteps.findIndex(step => step.id === strokeRevealRequest.stepId) : -1;
+  const track = useTimelineWindow(offsets, minimized, revealIndex, strokeRevealRequest);
+
+  useEffect(() => {
+    if (strokeRevealRequest) setMinimized(false);
+  }, [strokeRevealRequest]);
 
   // ─── Compute start times (with 500ms gap between cards) ──────────────────
   const startTimesMap = useMemo(() => {
@@ -322,7 +353,7 @@ export default function GlobalAudioTimeline({
   return (
     <div className="flex-shrink-0 bg-[#0a0a14] border-t border-[#1a1a2e]">
       {/* ─── Header ─────────────────────────────────────────────────────── */}
-      <div data-drag-handle className="flex items-center justify-between px-3 py-1.5 border-b border-[#1a1a2e] cursor-grab active:cursor-grabbing">
+      <div data-drag-handle={docked ? undefined : true} className={`flex items-center justify-between px-3 py-1.5 border-b border-[#1a1a2e] ${docked ? '' : 'cursor-grab active:cursor-grabbing'}`}>
         <div className="flex items-center gap-2">
           <span className="text-[10px] text-orange-400/80 uppercase tracking-wider font-bold">Audio Sync</span>
           <span className="text-[10px] text-slate-600">{unifiedSteps.length} items · {pages.length} pages</span>
@@ -346,11 +377,19 @@ export default function GlobalAudioTimeline({
               <button onClick={() => onAudioFileChange(null)} className="text-slate-600 hover:text-red-400 transition-colors" title="Remove audio"><Trash2 className="w-3 h-3" /></button>
             </>
           )}
-          <button onClick={() => setMinimized(m => !m)} className="p-0.5 rounded hover:bg-[#12121f] text-slate-500 hover:text-blue-300">
+          <button onClick={() => { setMinimized(m => !m); setMoveMenuStepId(null); }} className="p-0.5 rounded hover:bg-[#12121f] text-slate-500 hover:text-blue-300">
             <ChevronDown className={`w-3.5 h-3.5 transition-transform ${minimized ? 'rotate-180' : ''}`} />
           </button>
         </div>
       </div>
+      {targetPage && (
+        <div className="flex items-center gap-2 border-b border-[#1a1a2e] px-3 py-1.5 text-xs text-slate-200">
+          <span role="status">This element is on {targetPage.name}.{targetPage.current && ` Viewing ${targetPage.current}.`}</span>
+          <button type="button" onClick={targetPage.goTo} className="rounded border border-cyan-400/40 px-2 py-0.5 text-cyan-200 hover:bg-cyan-400/10">
+            Go to {targetPage.name}
+          </button>
+        </div>
+      )}
 
       {/* ─── Cards track ────────────────────────────────────────────────── */}
       {!minimized && (
@@ -368,6 +407,9 @@ export default function GlobalAudioTimeline({
                 const pageIdx = pageIds.indexOf(pid);
                 const pageColor = PAGE_COLORS_HEX[Math.max(0, pageIdx) % PAGE_COLORS_HEX.length];
                 const isHovered = hoveredStepId === us.id;
+                const isSelectedCard = us.id === selectedCardId;
+                const isMoveMenuOpen = us.id === moveMenuStepId;
+                const isStroke = !!us.step && isOverlayStep(us.step) && strokeStepIds.has(us.id);
                 const stepDuration = getDuration(us.id, us.isPreloaded);
                 const stepStart = startTimesMap.get(us.id) ?? 0;
                 const stepEnd = stepStart + stepDuration;
@@ -391,7 +433,9 @@ export default function GlobalAudioTimeline({
                 let isSelected = false;
                 let isManualCard = false;
                 if (us.step) {
-                  if (isOverlayStep(us.step)) {
+                  if (us.step.introEffect === 'chapter') {
+                    info = { icon: null, label: INTRO_CHAPTER_LABEL };
+                  } else if (isOverlayStep(us.step)) {
                     info = { icon: null, label: us.step.label };
                   } else if (us.step.shapeIds.length > 0) {
                     info = getShapeIcon(editor, us.step.shapeIds[0], diagramData);
@@ -408,10 +452,16 @@ export default function GlobalAudioTimeline({
                       <div className="flex-shrink-0 self-stretch rounded-full" style={{ width: TIMELINE_SEPARATOR_WIDTH - 12, marginInline: 6, backgroundColor: `${pageColor}40` }} />
                     )}
                     <div
+                      data-audio-sync-card={us.id}
+                      onClickCapture={event => {
+                        if (event.target instanceof Element && event.target.closest('[data-delete-timeline-stroke]')) return;
+                        onSelectCard(us.id);
+                        if (moveMenuStepId && !isMoveMenuOpen) setMoveMenuStepId(null);
+                      }}
                       onMouseEnter={() => setHoveredStepId(us.id)}
                       onMouseLeave={() => setHoveredStepId(null)}
                       style={{ width: TIMELINE_CARD_WIDTH - 8, marginInline: 4 }}
-                      className={`flex-shrink-0 rounded-lg border flex flex-col overflow-hidden transition-all ${
+                      className={`flex-shrink-0 rounded-lg border flex flex-col overflow-hidden transition-all ${isSelectedCard ? 'ring-1 ring-inset ring-cyan-300/80' : ''} ${
                         isMerged
                           ? 'border-purple-400/50 bg-purple-500/8 shadow-[0_0_8px_rgba(168,85,247,0.1)]'
                           : isActive
@@ -428,7 +478,7 @@ export default function GlobalAudioTimeline({
                       }`}
                     >
                       {/* Header */}
-                      <div className="flex items-center gap-1.5 px-2 py-1.5 border-b border-white/[0.06] bg-gradient-to-r from-[#12122a] to-[#0d0d1a]">
+                      <button type="button" aria-pressed={isSelectedCard} className="flex w-full items-center gap-1.5 border-b border-white/[0.06] bg-gradient-to-r from-[#12122a] to-[#0d0d1a] px-2 py-1.5 text-left focus-visible:outline focus-visible:outline-inset focus-visible:outline-cyan-300">
                         <span className="text-[9px] font-bold text-blue-400/70">{String(displayNum).padStart(2, '0')}</span>
                         {us.isPreloaded && <span className="text-[7px] text-slate-600">⚡</span>}
                         {isMerged && <span className="text-[7px] text-purple-400">🔗</span>}
@@ -446,10 +496,10 @@ export default function GlobalAudioTimeline({
                         )}
                         {pageIds.length > 1 && (
                           <span className="text-[7px] font-bold px-1 rounded-full" style={{ backgroundColor: `${pageColor}20`, color: pageColor }}>
-                            {pages[pageIdx]?.name || `P${pageIdx + 1}`}
+                            {getAudioSyncPageLabel(pages, pid) || `P${pageIdx + 1}`}
                           </span>
                         )}
-                      </div>
+                      </button>
 
                       {/* Play + Duration control */}
                       <div className="px-2 py-2 flex items-center gap-1.5">
@@ -507,6 +557,32 @@ export default function GlobalAudioTimeline({
                           )}
                         </div>
                       </div>
+                      {((us.move && us.move.count > 1) || isStroke) && (
+                        <div className="mt-auto flex items-center border-t border-white/[0.06] px-2 py-1">
+                          {us.move && us.move.count > 1 && (
+                            <TimelineCardMoveButton position={us.move.position} open={isMoveMenuOpen}
+                              onToggle={() => setMoveMenuStepId(isMoveMenuOpen ? null : us.id)} />
+                          )}
+                          {isStroke && (
+                            <button type="button" data-delete-timeline-stroke aria-label="Delete stroke" title="Delete stroke"
+                              onClick={() => {
+                                if (!onDeleteStroke(us.id)) return;
+                                if (previewingStepId === us.id) stopPreview();
+                                if (isMoveMenuOpen) setMoveMenuStepId(null);
+                              }}
+                              className="ml-auto rounded p-0.5 text-red-400/60 hover:bg-red-500/10 hover:text-red-400">
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {isMoveMenuOpen && us.move && (
+                        <TimelineCardMoveMenu {...us.move} onMove={destination => {
+                          stopPreview();
+                          onMoveCard(us.id, destination);
+                          setMoveMenuStepId(null);
+                        }} />
+                      )}
                     </div>
                   </div>
                 );

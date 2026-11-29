@@ -4,6 +4,7 @@ type PresentationTool = 'pointer' | 'laser';
 
 interface PresentationContextValue {
   isPresenting: boolean;
+  fullscreenFallback: boolean;
   togglePresentation: () => void;
   registerPresentationGuard: (guard: () => boolean) => () => void;
   presentationTool: PresentationTool;
@@ -12,6 +13,7 @@ interface PresentationContextValue {
 
 const PresentationContext = createContext<PresentationContextValue>({
   isPresenting: false,
+  fullscreenFallback: false,
   togglePresentation: () => {},
   registerPresentationGuard: () => () => {},
   presentationTool: 'pointer',
@@ -20,6 +22,7 @@ const PresentationContext = createContext<PresentationContextValue>({
 
 export function PresentationProvider({ children }: { children: React.ReactNode }) {
   const [isPresenting, setIsPresenting] = useState(false);
+  const [fullscreenFallback, setFullscreenFallback] = useState(false);
   const [presentationTool, setPresentationTool] = useState<PresentationTool>('pointer');
   const guards = useRef(new Set<() => boolean>());
   const registerPresentationGuard = useCallback((guard: () => boolean) => {
@@ -30,30 +33,44 @@ export function PresentationProvider({ children }: { children: React.ReactNode }
   const togglePresentation = useCallback(() => {
     if (!isPresenting) {
       if ([...guards.current].some(guard => !guard())) return;
-      document.documentElement.requestFullscreen().then(() => {
+      const enterPresentation = async () => {
+        try {
+          await document.documentElement.requestFullscreen?.();
+        } catch {
+          // The canvas can still present within the available viewport.
+        }
+        setFullscreenFallback(!document.fullscreenElement);
         setIsPresenting(true);
         setPresentationTool('pointer');
-      }).catch(() => {
-        setIsPresenting(true);
-        setPresentationTool('pointer');
-      });
+      };
+      void enterPresentation();
     } else {
       if (document.fullscreenElement) {
         document.exitFullscreen();
       }
+      setFullscreenFallback(false);
       setIsPresenting(false);
     }
   }, [isPresenting]);
 
   useEffect(() => {
     const handleFullscreenChange = () => {
-      if (!document.fullscreenElement && isPresenting) {
+      if (!document.fullscreenElement && isPresenting && !fullscreenFallback) {
         setIsPresenting(false);
       }
     };
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
-  }, [isPresenting]);
+  }, [isPresenting, fullscreenFallback]);
+
+  useEffect(() => {
+    if (!fullscreenFallback) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') togglePresentation();
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [fullscreenFallback, togglePresentation]);
 
   useEffect(() => {
     const el = document.documentElement;
@@ -68,7 +85,7 @@ export function PresentationProvider({ children }: { children: React.ReactNode }
   }, [isPresenting, presentationTool]);
 
   return (
-    <PresentationContext.Provider value={{ isPresenting, togglePresentation, registerPresentationGuard, presentationTool, setPresentationTool }}>
+    <PresentationContext.Provider value={{ isPresenting, fullscreenFallback, togglePresentation, registerPresentationGuard, presentationTool, setPresentationTool }}>
       {children}
     </PresentationContext.Provider>
   );

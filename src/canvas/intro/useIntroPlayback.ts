@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import type { AnimationStep } from '../types';
-import { INTRO_SHEEN_VOLUME, introDuration, type IntroPlayback } from './playback';
+import { INTRO_ELECTRIC_SECONDS, introDuration, type IntroPlayback } from './playback';
 
-export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts }: {
+export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen }: {
   locked: boolean; steps: AnimationStep[]; currentStep: number; audioPlaying: boolean;
   audioRef: RefObject<HTMLAudioElement | null>; getAudioStarts: () => Map<string, number>;
+  sheen: { id: string; startedAt: number } | null;
 }): IntroPlayback {
   const [elapsed, setElapsed] = useState<Record<string, number>>({});
   const starts = useRef<Record<string, number>>({});
@@ -27,7 +28,12 @@ export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, aud
     }
     const tick = (now: number) => {
       const values: Record<string, number> = {};
-      let active = audioPlaying;
+      let active = audioPlaying && effects.length > 0;
+      if (sheen) {
+        const time = (now - sheen.startedAt) / 1000;
+        values[sheen.id] = Math.min(INTRO_ELECTRIC_SECONDS, time);
+        if (time < INTRO_ELECTRIC_SECONDS) active = true;
+      }
       for (const { step, index } of effects) {
         const duration = introDuration(step);
         const audioStart = audioTimes.get(step.id);
@@ -40,17 +46,17 @@ export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, aud
         else if (!sounded.current.has(step.id) && time < duration) {
           sounded.current.add(step.id);
           try {
-            const audio = new Audio(step.introEffect === 'chapter' ? '/sounds/highlight_line.mp3' : '/sounds/intro-sheen.wav');
-            audio.volume = step.introEffect === 'chapter' ? .2 : INTRO_SHEEN_VOLUME;
+            const audio = new Audio('/sounds/highlight_line.mp3');
+            audio.volume = .2;
             audio.play().catch(() => {});
           } catch {}
         }
       }
-      setElapsed(old => effects.every(({ step }) => old[step.id] === values[step.id]) ? old : values);
-      if (active && effects.length) frame = requestAnimationFrame(tick);
+      setElapsed(old => Object.keys(old).length === Object.keys(values).length && Object.keys(values).every(id => old[id] === values[id]) ? old : values);
+      if (active) frame = requestAnimationFrame(tick);
     };
     tick(performance.now());
     return () => { if (frame !== undefined) cancelAnimationFrame(frame); };
-  }, [locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts]);
+  }, [locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen]);
   return { locked, elapsed };
 }

@@ -42,7 +42,7 @@ assert.ok(!hasBlockingBrushOverlap({ ...horizontal, points: [{ x: .2, y: .7 }] }
 const browser = await puppeteer.launch({
   executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   headless: true,
-  args: ['--autoplay-policy=no-user-gesture-required'],
+  args: ['--autoplay-policy=no-user-gesture-required', '--incognito'],
   defaultViewport: { width: 1700, height: 1000 },
 });
 const base = process.env.VIDEO_TEST_URL || 'http://127.0.0.1:5173';
@@ -56,7 +56,16 @@ try {
   page.setDefaultTimeout(15000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  page.on('dialog', dialog => void dialog.accept());
+  let confirmDelete = true;
+  let deleteWarning = '';
+  page.on('dialog', dialog => {
+    if (dialog.message().startsWith('Delete this ')) {
+      deleteWarning = dialog.message();
+      void (confirmDelete ? dialog.accept() : dialog.dismiss());
+    } else {
+      void dialog.accept();
+    }
+  });
   await page.setRequestInterception(true);
   page.on('request', request => {
     const { pathname } = new URL(request.url());
@@ -119,6 +128,269 @@ try {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, String(value));
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }, value);
+
+  await mount(lesson);
+  await clickLock('Locked');
+  await page.waitForSelector('[data-shape-id="shape:red"] img', { visible: true });
+  await page.click('[data-tool="brushhighlight"]');
+  const undo = '[aria-label="Undo stroke"]';
+  const redo = '[aria-label="Redo stroke"]';
+  await page.waitForSelector(`${undo}:disabled`);
+  await page.waitForSelector(`${redo}:disabled`);
+  const start = await point('shape:red', .12, .64);
+  const end = await point('shape:red', .32, .64);
+  const previewOpacity = await page.$eval(surface, (element, { start, end }) => {
+    // Synthetic pointer events have no browser-owned capture. Simulate losing
+    // the first contact without any terminal event, then starting a new one.
+    element.setPointerCapture = () => {};
+    const dispatch = (target, type, id, position, pointerType = 'pen') => target.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, pointerId: id, pointerType, isPrimary: pointerType === 'pen' || id === 10, button: 0,
+      clientX: position.x, clientY: position.y,
+    }));
+    dispatch(element, 'pointerdown', 8, start);
+    const opacity = getComputedStyle(document.querySelector('[data-testid="brush-tip"]').previousElementSibling).strokeOpacity;
+    dispatch(element, 'pointerdown', 9, start);
+    dispatch(element, 'pointerdown', 10, start, 'touch');
+    dispatch(element, 'pointerdown', 11, start, 'touch');
+    dispatch(element, 'lostpointercapture', 9, start);
+    dispatch(document.body, 'pointerup', 9, end);
+    dispatch(element, 'pointerdown', 12, start);
+    dispatch(element, 'pointercancel', 12, start);
+    return Number(opacity);
+  }, { start, end });
+  assert.ok(previewOpacity > 0 && previewOpacity < 1, 'the preview must let content show through while the stroke is in progress');
+  assert.equal(await page.$(queueButton), null, 'Brush Highlight should join the timeline automatically');
+  await page.waitForFunction(() => document.querySelector('[role="alert"]')?.textContent.includes('Stroke interrupted'));
+
+  const drawLoop = async (tool, y) => {
+    await page.click(`[data-tool="${tool}"]`);
+    const [first, ...corners] = await Promise.all([[.12, y], [.30, y], [.30, y + .07], [.12, y + .07], [.12, y]]
+      .map(([x, y]) => point('shape:red', x, y)));
+    await page.mouse.move(first.x, first.y);
+    await page.mouse.down();
+    for (const corner of corners) await page.mouse.move(corner.x, corner.y, { steps: 5 });
+    await page.mouse.up();
+  };
+  await drawLoop('onesecglow', .2);
+  await drawLoop('paintbwnoblur', .42);
+  const drawingTypes = data => data.highlightRegions.filter(region => region.id !== freeS.id)
+    .map(region => region.noBlur ? 'no-blur' : region.type);
+  const drawingLabels = ['Brush Highlight', '0.5 sec Glow', 'Paint B&W No Blur'];
+  const checkDrawings = async expected => {
+    const data = await save();
+    assert.deepEqual(drawingTypes(data), expected);
+    const inserted = data.animationSteps.filter(step => drawingLabels.includes(step.label));
+    assert.deepEqual(inserted.map(step => step.label), drawingLabels.slice(0, expected.length));
+    const pageEnd = data.animationSteps.findLastIndex(step => step.pageId === 'page:one');
+    assert.deepEqual(data.animationSteps.slice(pageEnd - expected.length, pageEnd + 1).map(step => step.id),
+      [freeS.stepId, ...inserted.map(step => step.id)]);
+    assert.equal(data.animationSteps[pageEnd + 1].pageId, 'page:two');
+  };
+  await checkDrawings(['highlight', 'glow', 'no-blur']);
+  for (const expected of [['highlight', 'glow'], ['highlight'], []]) {
+    await page.click(`${undo}:enabled`);
+    await checkDrawings(expected);
+  }
+  await page.waitForSelector(`${undo}:disabled`);
+  for (const expected of [['highlight'], ['highlight', 'glow'], ['highlight', 'glow', 'no-blur']]) {
+    await page.click(`${redo}:enabled`);
+    await checkDrawings(expected);
+  }
+  await page.waitForSelector(`${redo}:disabled`);
+  await page.click(brushButton);
+  assert.equal(await page.$(undo), null);
+  console.log('Brush preview opacity and toolbar Undo/Redo for all three drawing tools passed.');
+
+  const strokeDrafts = (await save()).highlightRegions.filter(region => region.id !== freeS.id);
+  const soundSwitch = 'input[role="switch"]';
+  const selectStroke = async id => {
+    const target = `[data-queue-edit="${id}"]`;
+    await page.$eval(target, path => path.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await page.waitForSelector(soundSwitch, { visible: true });
+    return page.$eval(soundSwitch, control => control.checked);
+  };
+  await page.click('[data-tool="editbrush"]');
+  for (const [index, region] of strokeDrafts.entries()) {
+    assert.equal(await selectStroke(region.id), index > 0, 'each stroke type starts with its own sound default');
+    await page.click(soundSwitch);
+  }
+  const syncLesson = await save();
+  const drawn = syncLesson.highlightRegions.filter(region => region.id !== freeS.id);
+  assert.deepEqual(drawn.map(region => region.soundEnabled), [true, false, false]);
+  const movedMask = { ...drawn[2], id: 'moved-mask', stepId: 'moved-mask-step', pageId: 'page:two' };
+  syncLesson.highlightRegions.push(movedMask);
+  const arrow = { id: 'sync-arrow', stepId: 'sync-arrow-step', pageId: 'page:one', x: 700, y: 300, rotation: 0, keepDuration: 2 };
+  syncLesson.pointerArrows = [arrow];
+  syncLesson.animationSteps.push(
+    { id: arrow.stepId, shapeIds: [], pageId: arrow.pageId, label: 'Pointer', action: 'enter', animation: 'appear', duration: 500 },
+    { id: movedMask.stepId, shapeIds: [movedMask.imageShapeId], pageId: movedMask.pageId, label: 'Paint B&W No Blur', action: 'enter', animation: 'appear', duration: 500 },
+  );
+  await mount(syncLesson);
+  await clickLock('Locked');
+  await goTo('page:one', 'shape:red');
+  await page.click('[data-tool="editbrush"]');
+  for (const [index, region] of drawn.entries()) {
+    assert.equal(await selectStroke(region.id), index === 0, 'sound overrides survive saving and reopening');
+  }
+  await page.click('[data-tool="editbrush"]');
+  console.log('Per-stroke sound defaults, edits, and saved overrides passed.');
+  const scene = '[data-testid="lesson-scene"]';
+  const dock = '[aria-label="Audio Sync timeline"]';
+  const audioSync = '[data-tool="audiosync"]';
+  const measureSync = () => page.evaluate(({ scene, dock, ids }) => {
+    const stage = document.querySelector(scene).getBoundingClientRect();
+    const image = document.querySelector('[data-shape-id="shape:red"] img').getBoundingClientRect();
+    return { width: stage.width, height: stage.height, bottom: stage.bottom, dockTop: document.querySelector(dock)?.getBoundingClientRect().top,
+      overlays: ids.map(([attribute, id]) => {
+        const rect = document.querySelector(`[${attribute}="${id}"]`).getBoundingClientRect();
+        return [(rect.x - image.x) / image.width, (rect.y - image.y) / image.height, rect.width / image.width, rect.height / image.height];
+      }) };
+  }, { scene, dock, ids: [...drawn.map(region => ['data-region-id', region.id]), ['data-pointer-arrow', arrow.id]] });
+  const full = await measureSync();
+  const originalCamera = await page.evaluate(({ scene }) => {
+    const editor = window.__introEditor;
+    const scale = Number(document.querySelector(scene).dataset.sceneScale);
+    const camera = { x: -25, y: -15, z: 1.1 };
+    editor.setCamera({ ...camera, z: camera.z * scale }, { force: true });
+    return camera;
+  }, { scene });
+  await page.click(audioSync);
+  await page.waitForFunction((scene, height) => document.querySelector(scene).getBoundingClientRect().height < height - 10, {}, scene, full.height);
+  const fittedScene = await measureSync();
+  assert.ok(Math.abs(fittedScene.width / fittedScene.height - 16 / 9) < .002);
+  assert.ok(fittedScene.bottom <= fittedScene.dockTop + 1, 'the entire scene must fit above Audio Sync');
+  for (let index = 0; index < full.overlays.length; index++) {
+    for (let coordinate = 0; coordinate < 4; coordinate++) {
+      assert.ok(Math.abs(full.overlays[index][coordinate] - fittedScene.overlays[index][coordinate]) < .003,
+        `overlay ${index} must stay aligned with its image when the scene fits`);
+    }
+  }
+  const card = id => `[data-audio-sync-card="${id}"] > button`;
+  const outline = id => `[data-audio-sync-highlight="${id}"]`;
+  for (const [index, coords] of [[.2, .64], [.2, .235], [.2, .455]].entries()) {
+    const target = `[data-stroke-timeline-target="${drawn[index].id}"]`;
+    await page.waitForSelector(target);
+    const hit = await point('shape:red', ...coords);
+    await page.mouse.click(hit.x, hit.y);
+    await page.waitForSelector(`${card(drawn[index].stepId)}[aria-pressed="true"]`);
+    assert.equal(await page.$eval(target, path => document.activeElement === path), true);
+    assert.equal(await page.$eval(target, path => getComputedStyle(path).outlineStyle), 'none',
+      'focus must not paint the browser outline across the normalized SVG');
+  }
+  const keyboardTarget = `[data-stroke-timeline-target="${drawn[0].id}"]`;
+  await page.keyboard.press('Tab');
+  await page.$eval(keyboardTarget, path => path.focus());
+  await page.keyboard.press('Enter');
+  await page.waitForSelector(`${card(drawn[0].stepId)}[aria-pressed="true"]`);
+  assert.equal(await page.$eval(keyboardTarget, path => getComputedStyle(path).strokeWidth), '2px',
+    'keyboard focus stays visible on the stroke itself');
+  await page.click(card(drawn[0].stepId));
+  await page.waitForSelector(outline(drawn[0].id), { visible: true });
+  await page.click(card(movedMask.stepId));
+  await page.waitForSelector(outline(movedMask.id), { visible: true });
+  assert.equal(await page.$(`${dock} [role="status"]`), null, 'use the image page if a saved mask points to an earlier page');
+  await page.click(card('blue'));
+  await page.waitForFunction(() => Math.abs(window.__introEditor.getCamera().x + 2000) < .1);
+  await page.waitForSelector(outline('shape:blue'), { visible: true });
+  await page.click(card('green'));
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="status"]')].some(status => status.textContent.includes('This element is on Page 3.')));
+  assert.match(await page.$eval(`${dock} [role="status"]`, status => status.textContent), /Viewing Page 2/);
+  assert.equal(await page.evaluate(() => window.__introEditor.getCurrentPageId()), 'page:one');
+  const goToPage = `${dock} [role="status"] + button`;
+  assert.equal(await page.$eval(goToPage, button => button.textContent.trim()), 'Go to Page 3');
+  await page.click(goToPage);
+  await page.waitForSelector(outline('shape:green'), { visible: true });
+  await page.waitForSelector(`${card('green')}[aria-pressed="true"]`);
+  const savedDuringSync = await save();
+  assert.equal(savedDuringSync.editingPageId, 'page:one');
+  assert.ok(Math.abs(savedDuringSync.camera.x - originalCamera.x) < .001 && Math.abs(savedDuringSync.camera.y - originalCamera.y) < .001);
+  assert.ok(Math.abs(savedDuringSync.camera.z - originalCamera.z) < .001);
+  await page.click(audioSync);
+  await page.waitForSelector(dock, { hidden: true });
+  await page.waitForFunction((scene, expected) => {
+    const editor = window.__introEditor;
+    const camera = editor.getCamera();
+    return editor.getCurrentPageId() === 'page:one' && Math.abs(camera.x - expected.x) < .001 && Math.abs(camera.y - expected.y) < .001 &&
+      Math.abs(camera.z / Number(document.querySelector(scene).dataset.sceneScale) - expected.z) < .001;
+  }, {}, scene, originalCamera);
+  assert.equal(await page.$('[data-audio-sync-highlight]'), null);
+  console.log('Audio Sync fits the full scene with aligned drawings, previews cards across guides and pages, and restores the editing view.');
+
+  const pageSteps = savedDuringSync.animationSteps.filter(step => step.pageId === 'page:one').map(step => step.id);
+  const movedCardId = pageSteps.at(-1);
+  const otherSteps = savedDuringSync.animationSteps.filter(step => step.pageId !== 'page:one');
+  const moveButton = '[aria-label="Move card position"]';
+  const moveMenu = '[aria-label="Move card within page"]';
+  const pageNumberInput = `${moveMenu} [aria-label="Page card number"]`;
+  const pageModeInput = `${moveMenu} [aria-label="Move relative to page card"]`;
+  const confirmMove = `${moveMenu} button[type="submit"]`;
+  const audioCard = id => `[data-audio-sync-card="${id}"]`;
+  const mainCard = id => `[data-timeline-step="${id}"]`;
+  const openMoveMenu = async cardSelector => {
+    const button = `${cardSelector} ${moveButton}`;
+    await page.waitForSelector(button, { visible: true });
+    await page.click(button);
+    await page.waitForSelector(moveMenu, { visible: true });
+  };
+  await page.click(audioSync);
+  await page.waitForSelector(dock);
+  await openMoveMenu(audioCard(movedCardId));
+  assert.equal(await page.$eval(pageNumberInput, input => Number(input.max)), pageSteps.length);
+  await page.locator(pageNumberInput).fill(String(pageSteps.length + 1));
+  await page.waitForSelector(`${confirmMove}:disabled`);
+  await page.click(`${moveMenu} button:first-of-type`);
+  await page.waitForSelector(moveMenu, { hidden: true });
+  const firstOnPage = [movedCardId, ...pageSteps.filter(id => id !== movedCardId)];
+  const afterAudioMove = await save();
+  assert.deepEqual(afterAudioMove.animationSteps.filter(step => step.pageId === 'page:one').map(step => step.id), firstOnPage);
+  assert.deepEqual(afterAudioMove.animationSteps.filter(step => step.pageId !== 'page:one'), otherSteps);
+  assert.deepEqual(afterAudioMove.globalAudioDurations, savedDuringSync.globalAudioDurations);
+  await openMoveMenu(audioCard(movedCardId));
+  await page.locator(pageNumberInput).fill('2');
+  await page.click(confirmMove);
+  await page.waitForSelector(moveMenu, { hidden: true });
+  await page.click('[data-tool="maintimeline"]');
+  await page.waitForSelector(mainCard(movedCardId));
+  const mainOrder = () => page.$$eval('[data-timeline-step]', cards => cards.map(card => card.dataset.timelineStep));
+  assert.deepEqual(await mainOrder(), [firstOnPage[1], movedCardId, ...firstOnPage.slice(2)]);
+  await openMoveMenu(mainCard(movedCardId));
+  await page.select(pageModeInput, 'before');
+  await page.locator(pageNumberInput).fill('1');
+  await page.click(confirmMove);
+  await page.waitForSelector(moveMenu, { hidden: true });
+  assert.deepEqual(await mainOrder(), firstOnPage);
+  await openMoveMenu(mainCard(movedCardId));
+  await page.click(`${moveMenu} button:nth-of-type(2)`);
+  await page.click(audioSync);
+  await page.waitForSelector(audioCard(movedCardId));
+  const pageOrderInAudioSync = await page.$$eval('[data-audio-sync-card]', (cards, pageSteps) =>
+    cards.map(card => card.dataset.audioSyncCard).filter(id => pageSteps.includes(id)), pageSteps);
+  assert.deepEqual(pageOrderInAudioSync, pageSteps, 'moves in Main Timeline must also appear in Audio Sync');
+  console.log('Same-page timeline moves, shared card order, and preserved audio settings passed.');
+
+  const deleteButton = '[aria-label="Delete stroke"]';
+  confirmDelete = false;
+  await page.click(`${audioCard(drawn[0].stepId)} ${deleteButton}`);
+  assert.match(deleteWarning, /Brush Highlight.*canvas and both timelines/);
+  assert.ok((await save()).highlightRegions.some(region => region.id === drawn[0].id), 'cancel keeps the stroke');
+  confirmDelete = true;
+  await page.click(`${audioCard(drawn[0].stepId)} ${deleteButton}`);
+  await page.waitForSelector(audioCard(drawn[0].stepId), { hidden: true });
+  await page.click('[data-tool="maintimeline"]');
+  await page.waitForSelector(mainCard(drawn[1].stepId));
+  assert.equal(await page.$(mainCard(drawn[0].stepId)), null);
+  await page.click(`${mainCard(drawn[1].stepId)} ${deleteButton}`);
+  await page.waitForSelector(mainCard(drawn[1].stepId), { hidden: true });
+  await page.click(audioSync);
+  await page.waitForSelector(audioCard(drawn[2].stepId));
+  assert.equal(await page.$(audioCard(drawn[1].stepId)), null);
+  const afterDeletion = await save();
+  for (const deleted of drawn.slice(0, 2)) {
+    assert.ok(!afterDeletion.animationSteps.some(step => step.id === deleted.stepId));
+    assert.ok(!afterDeletion.highlightRegions.some(region => region.id === deleted.id));
+  }
+  assert.ok(await page.$('[data-shape-id="shape:red"] img'), 'the original image is preserved');
+  console.log('Confirmed deletion from both timelines, cancellation, and preservation of the source image passed.');
 
   await mount(lesson);
   await page.waitForSelector('[data-intro-logo] [aria-label="The Revision League"]');
@@ -257,15 +529,16 @@ try {
   assert.equal(await page.$('[role="dialog"]'), null);
   const reportedPages = await page.$$eval('[role="alert"] button', buttons => buttons.map(b => b.textContent));
   assert.ok(reportedPages.includes('Page 2 · 2') && reportedPages.includes('Page 3 · 1'), reportedPages.join(', '));
-  await page.click('[role="alert"] button:first-of-type');
-  await page.waitForSelector('[data-brush-pending][role="button"]', { visible: true });
+  await page.locator('aside[role="alert"] button').filter(button => button.textContent?.trim() === 'Page 2 · 2').click();
+  await page.waitForSelector(`${queueButton}[aria-pressed="true"]`);
+  await page.waitForSelector('[data-brush-pending]', { visible: true });
   assert.equal((await page.$$('[data-brush-pending]')).length, 2);
   const [a, b, c] = brushRegions(drafts);
   await queueAt(b, 'shape:red');
   await waitCount(2);
   await queueAt(a, 'shape:red');
   await waitCount(1);
-  await page.click('[role="alert"] div button');
+  await page.locator('aside[role="alert"] button').filter(button => button.textContent?.trim() === 'Page 3 · 1').click();
   await page.waitForSelector('[data-shape-id="shape:green"] img', { visible: true });
   await queueAt(c, 'shape:green');
   await waitCount(0);
@@ -282,7 +555,7 @@ try {
   await page.waitForSelector(`[data-region-id="${b.id}"]`, { hidden: true });
   assert.ok(await page.$('[data-shape-id="shape:red"]'));
   await page.click('[data-tool="audiosync"]');
-  await page.waitForFunction(() => document.querySelector('.hide-tldraw-toolbar')?.parentElement?.parentElement?.textContent.includes('Brush B&W'));
+  await page.waitForFunction(dock => document.querySelector(dock)?.textContent.includes('Brush B&W'), {}, dock);
   const remaining = await save();
   assert.deepEqual(stepIds(remaining), [a.stepId, c.stepId]);
   assert.deepEqual(brushRegions(remaining).map(region => region.id), [a.id, c.id]);

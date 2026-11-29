@@ -1,5 +1,6 @@
-import { prepareIntroPage, introStepsForPage, rebaseIntroLabels } from './intro/createIntro';
+import { getIntroLogoEffectId, prepareIntroPage, introStepsForPage, rebaseIntroLabels } from './intro/createIntro';
 import { useIntroPlayback } from './intro/useIntroPlayback';
+import { INTRO_ELECTRIC_SECONDS, INTRO_NARRATION_DELAY_SECONDS, INTRO_SHEEN_VOLUME, withoutIntroBrandingSteps } from './intro/playback';
 import { useToolbarPreferences } from './useToolbarPreferences';
 import { isOverlayStep, isShapeVisibleAtStep } from './stepVisibility';
 import BrushStrokeInput from './BrushStrokeInput';
@@ -13,14 +14,14 @@ import LiveSwipeMask from './LiveSwipeMask';
 import { LiveFreehandGlow } from './FreehandGlow';
 import { GLOW_SECONDS, GLOW_STEP_LABEL, getGlowLoopPath, isGlowStepLabel, normalizeGlowStep } from './glowRegion';
 import { createRegionPlaybackClock } from './regionPlaybackClock';
-import { BRUSH_HIGHLIGHT_SOUND_VOLUME, getTimedRegionSound } from './regionSounds';
+import { getRegionSoundEnabled, getTimedRegionSound } from './regionSounds';
 import { getSwipeOutline, isSwipeInViewport, SWIPE_SECONDS } from './swipeReveal';
 import type { VideoPayload } from './video/timeline';
 import { generateHandDrawnHighlightPath } from './video/highlightGeometry';
 import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { getSnapshot, loadSnapshot, toRichText, createShapeId } from 'tldraw';
 import type { Editor, TLImageShape, TLShapeId } from 'tldraw';
-import { Lock, Unlock, Save, ArrowLeft, ChevronLeft, ChevronRight, ChevronUp, Download, Upload, Palette, Boxes, Code2, FileText, Eye, ImageDown, RotateCcw, Trash2, PanelRight, FlipHorizontal2, Frame, Music } from 'lucide-react';
+import { Lock, Unlock, Maximize, Minimize, Save, ArrowLeft, ChevronLeft, ChevronRight, ChevronUp, Download, Upload, Palette, Boxes, Code2, FileText, Eye, ImageDown, RotateCcw, Trash2, PanelRight, FlipHorizontal2, Frame, Music, Undo2, Redo2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import CanvasEditor from './CanvasEditor';
 import { CANVAS_REVISION_HEADER } from './canvasSnapshot';
@@ -28,12 +29,14 @@ import { createSampleOOPLesson } from './sampleLesson';
 import type { AnimationStep, AnimationType, BrushStroke, StepAction, SubTopicLabel, LessonCanvasData, ShapeAnimationConfig, HighlightRegion, PointerArrow } from './types';
 import SubTopicTracker from './SubTopicTracker';
 import RecordingGuide from './RecordingGuide';
-import { SCENE, clampGuideIndex, nextSceneOrigin, resolveSceneGuides, fitImageToScene, getSceneCamera, getSceneScale, setSceneCamera } from './sceneLayout';
+import { SCENE, clampGuideIndex, nextSceneOrigin, resolveSceneGuides, fitImageToScene, getSceneCamera, getSceneScale, setSceneCamera, isSameSceneGuide } from './sceneLayout';
 import PagePanel from './PagePanel';
 import { applyIdleAnimation } from './animationEngine';
 import { applyStepAnimation, clearStepAnimations, applyBlinkAnimation, applyMoveAnimation, applyTeleportAnimation, rewindMoveRecords, applyZoomToShapes, rewindZoom } from './stepAnimations';
 import type { MoveRecord } from './stepAnimations';
-import { computeGoNextTimes, computeTimedEntries } from './audioTimingUtils';
+import { DEFAULT_DURATION, computeGoNextTimes, computeTimedEntries } from './audioTimingUtils';
+import { insertTimelineStepOnPage, isMainTimelineCard, moveTimelineCard, type TimelineCardDestination } from './timelineCardOrder';
+import { audioSyncShapeIds, getAudioSyncBounds, getAudioSyncPage, getAudioSyncPageLabel } from './audioSyncCanvas';
 import { parseClipboardLines } from './pasteUtils';
 import { usePresentation } from '../data/presentationContext';
 import LaserPointer from '../components/LaserPointer';
@@ -44,6 +47,8 @@ import DraggableWidget from './DraggableWidget';
 import NodeCatalog from './diagram/NodeCatalog';
 import { EMPTY_DIAGRAM } from './diagram/diagramTypes';
 import TimelineBar from './TimelineBar';
+import TimelineStrokeTargets from './TimelineStrokeTargets';
+import type { TimelineRevealRequest } from './useTimelineWindow';
 import GlobalAudioTimeline from './GlobalAudioTimeline';
 import type { DiagramData } from './diagram/diagramTypes';
 import './diagram/diagramStyles.css';
@@ -79,6 +84,7 @@ const FREEHAND_OUTLINE_TOOLS = [
 ] as const;
 
 type FreehandTool = 'fade' | typeof FREEHAND_OUTLINE_TOOLS[number]['mode'];
+const DRAWING_HISTORY_LABELS = new Set([BRUSH_HIGHLIGHT_LABEL, GLOW_STEP_LABEL, PAINT_BW_NO_BLUR_LABEL]);
 
 const TOOLBAR_TOOLS = [
   { id: 'previousstep', label: 'Previous step' },
@@ -274,6 +280,9 @@ interface LessonCanvasProps {
   subtopicTitle: string;
   initialData: LessonCanvasData | null;
   initialRevision?: string | null;
+  initialRecoveryId?: string;
+  initialSavedRevision?: string | null;
+  onOpenCanvasVersion?: (draftId?: string, canOpen?: () => boolean) => Promise<boolean>;
   siteId: string;
   watermark: string;
   backPath: string;
@@ -288,12 +297,15 @@ export default function LessonCanvas({
   subtopicTitle,
   initialData,
   initialRevision,
+  initialRecoveryId,
+  initialSavedRevision,
+  onOpenCanvasVersion,
   siteId,
   backPath,
   audioNotesMode,
   onToggleAudioNotes,
 }: LessonCanvasProps) {
-  const { isPresenting, togglePresentation, registerPresentationGuard, presentationTool } = usePresentation();
+  const { isPresenting, fullscreenFallback, togglePresentation, registerPresentationGuard, presentationTool } = usePresentation();
   const [isLocked, setIsLocked] = useState(true);
   const isLockedRef = useRef(true);
   isLockedRef.current = isLocked;
@@ -316,6 +328,19 @@ export default function LessonCanvas({
   const stageHostRef = useRef<HTMLDivElement>(null);
   const [stageScale, setStageScale] = useState(1);
   const previousStageRef = useRef({ enabled: sceneLayout, scale: 1 });
+  const lastTrackedPageRef = useRef<string | null>(null);
+  const audioSyncViewRef = useRef<{ pageId: ReturnType<Editor['getCurrentPageId']>; camera: ReturnType<typeof getSceneCamera> } | null>(null);
+  const restoreAudioSyncView = useCallback((ed: Editor) => {
+    const view = audioSyncViewRef.current;
+    audioSyncViewRef.current = null;
+    if (!view || !ed.getPage(view.pageId)) return;
+    if (ed.getCurrentPageId() !== view.pageId) {
+      // Restore the exact editing camera instead of snapping to the page's guide.
+      lastTrackedPageRef.current = view.pageId;
+      ed.setCurrentPage(view.pageId);
+    }
+    setSceneCamera(ed, view.camera, { force: true });
+  }, []);
 
   useLayoutEffect(() => {
     const host = stageHostRef.current;
@@ -323,6 +348,8 @@ export default function LessonCanvas({
     const measure = () => {
       const scale = Math.min(host.clientWidth / SCENE.width, host.clientHeight / SCENE.height);
       if (scale > 0) setStageScale(scale);
+      const ed = editorRef.current;
+      if (ed) ed.updateViewportScreenBounds(ed.getContainer());
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -344,6 +371,8 @@ export default function LessonCanvas({
     } else {
       editor.setCamera({ x: cam.x, y: cam.y, z: logicalZoom * (sceneLayout ? stageScale : 1) }, { force: true });
     }
+    const current = editor.getCamera();
+    setTldrawCamera(previous => previous?.x === current.x && previous.y === current.y && previous.z === current.z ? previous : current);
     previousStageRef.current = { enabled: sceneLayout, scale: stageScale };
   }, [editor, sceneLayout, stageScale, showPublicCanvas]);
   const [snapshot] = useState<unknown>(initialData?.snapshot || null);
@@ -395,6 +424,7 @@ export default function LessonCanvas({
 
   // ─── Global Audio Timeline state ───────────────────────────────────────
   const [showGlobalTimeline, setShowGlobalTimeline] = useState(false);
+  const [audioSyncCardId, setAudioSyncCardId] = useState<string | null>(null);
   const [globalAudioDurations, setGlobalAudioDurations] = useState<Record<string, number>>(initialData?.globalAudioDurations || {});
   const globalAudioDurationsRef = useRef(globalAudioDurations);
   globalAudioDurationsRef.current = globalAudioDurations;
@@ -409,6 +439,32 @@ export default function LessonCanvas({
   const isAudioDrivenRef = useRef(false);
   const [audioCountdown, setAudioCountdown] = useState<number | null>(null); // null = no countdown, number = seconds remaining
   const audioCountdownRef = useRef<ReturnType<typeof setInterval> | null>(null); // true when presentation is auto-advancing via global audio
+  const narrationStartTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const introSheenAudio = useRef<HTMLAudioElement | null>(null);
+  const [introSheen, setIntroSheen] = useState<{ id: string; startedAt: number } | null>(null);
+  const introSheenRef = useRef(introSheen);
+  const stopIntroPlayback = useCallback(() => {
+    if (narrationStartTimer.current !== null) clearTimeout(narrationStartTimer.current);
+    narrationStartTimer.current = null;
+    introSheenAudio.current?.pause();
+    introSheenAudio.current = null;
+    introSheenRef.current = null;
+  }, []);
+  const resetIntroPlayback = useCallback(() => {
+    stopIntroPlayback();
+    setIntroSheen(null);
+  }, [stopIntroPlayback]);
+  useEffect(() => stopIntroPlayback, [stopIntroPlayback]);
+
+  const playIntroSheen = useCallback((id: string) => {
+    const sheen = { id, startedAt: performance.now() };
+    introSheenRef.current = sheen;
+    setIntroSheen(sheen);
+    const sound = new Audio('/sounds/intro-sheen.wav');
+    sound.volume = INTRO_SHEEN_VOLUME;
+    introSheenAudio.current = sound;
+    sound.play().catch(() => {});
+  }, []);
 
   // ─── Laser Sync state ──────────────────────────────────────────────────
   const [showLaserTimeline, setShowLaserTimeline] = useState(false);
@@ -449,6 +505,8 @@ export default function LessonCanvas({
   const pendingRegionIds = useMemo(() => new Set(pendingRegions.map(region => region.id)), [pendingRegions]);
   const queuedRegionStepIds = useMemo(() => new Set(highlightRegions
     .filter(region => usesRegionQueue(region) && !pendingRegionIds.has(region.id)).map(region => region.stepId)), [highlightRegions, pendingRegionIds]);
+  const strokeStepIds = useMemo(() => new Set(highlightRegions
+    .filter(region => !pendingRegionIds.has(region.id)).map(region => region.stepId)), [highlightRegions, pendingRegionIds]);
   const [brushMode, setBrushMode] = useState<'draw' | 'draw-highlight' | 'queue' | 'edit' | null>(null);
   const [queueChoiceIds, setQueueChoiceIds] = useState<string[]>([]);
   const [queueOrder, setQueueOrder] = useState<string[]>([]);
@@ -460,7 +518,7 @@ export default function LessonCanvas({
     return numbers;
   }, [queueOrder, pendingRegions]);
   const queueUndo = useRef<string[]>([]);
-  const queueRedo = useRef<HighlightRegion[]>([]);
+  const queueRedo = useRef<{ region: HighlightRegion; step?: AnimationStep }[]>([]);
   const [brushDiameter, setBrushDiameter] = useState(24);
   const [brushError, setBrushError] = useState('');
   const [showQueueReview, setShowQueueReview] = useState(false);
@@ -610,6 +668,8 @@ export default function LessonCanvas({
   const brushDrawing = !isLocked && canvasMode === 'reveal' && (brushMode === 'draw' || brushMode === 'draw-highlight');
   const drawingSwipeMask = outlineDrawing || brushDrawing;
   const timelineTemporarilyHidden = drawingSwipeMask || (canvasMode === 'reveal' && highlightDrawing);
+  const audioSyncVisible = showGlobalTimeline && !isLocked && !isPresenting && !showPublicCanvas && !timelineTemporarilyHidden;
+  const audioSyncDocked = sceneLayout && audioSyncVisible;
   const hideCanvasEditingToolbar = drawingSwipeMask || (mainTimelineOpen && !timelineTemporarilyHidden);
   const freehandMaskDrawingRef = useRef<FreehandTool | false>(false);
   freehandMaskDrawingRef.current = freehandMaskDrawing;
@@ -621,6 +681,7 @@ export default function LessonCanvas({
   const [showToolsDropdown, setShowToolsDropdown] = useState(false);
   const [showGuideZoomPicker, setShowGuideZoomPicker] = useState(false);
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null);
+  const [strokeRevealRequest, setStrokeRevealRequest] = useState<(TimelineRevealRequest & { timeline: 'main' | 'audio' }) | null>(null);
   const { hiddenTools, toggleTool, ready: toolbarPreferencesReady, error: toolbarPreferencesError } = useToolbarPreferences(siteId, topicSlug, subtopicSlug);
   const pendingHighlightsRef = useRef<{ region: HighlightRegion; step: AnimationStep }[]>([]);
   const quickPlay = true;
@@ -880,42 +941,59 @@ export default function LessonCanvas({
     if (brushMode || highlightDrawing || maskDrawing || freehandMaskDrawing || pointerPlacing) setCanvasTool(null);
   }, [brushMode, highlightDrawing, maskDrawing, freehandMaskDrawing, pointerPlacing, setCanvasTool]);
 
-  const applyQueueDraftHistory = useCallback((redo: boolean) => {
+  const findQueueDraftHistory = useCallback((redo: boolean, drawingToolsOnly: boolean) => {
     const ed = editorRef.current;
-    if (!ed || isLockedRef.current) return false;
-    const regions = highlightRegionsRef.current;
-    const steps = new Set(animationStepsRef.current.map(step => step.id));
+    if (!ed || isLockedRef.current) return;
+    const steps = new Map(animationStepsRef.current.map(step => [step.id, step]));
+    const isDrawingToolStroke = (region: HighlightRegion) => DRAWING_HISTORY_LABELS.has(queuedRegionStep(region).label);
     if (redo) {
-      while (queueRedo.current.length) {
-        const region = queueRedo.current.pop()!;
-        if (!ed.getShape(region.imageShapeId as TLShapeId) || steps.has(region.stepId)) continue;
-        if (region.brush) {
-          const existing = regions.filter(other => other.pageId === region.pageId && other.imageShapeId === region.imageShapeId);
-          if (hasBlockingBrushOverlap(region.brush, existing)) {
-            setBrushError('Stroke could not be restored because it overlaps too much or overlaps Free S.');
-            return true;
-          }
-        }
-        queueUndo.current.push(region.id);
-        highlightRegionsRef.current = [...regions, region];
-        setHighlightRegions(highlightRegionsRef.current);
-        markDirty();
-        return true;
-      }
-    } else {
-      while (queueUndo.current.length) {
-        const id = queueUndo.current.pop();
-        const region = regions.find(candidate => candidate.id === id);
-        if (!region || steps.has(region.stepId)) continue;
-        queueRedo.current.push(region);
-        highlightRegionsRef.current = regions.filter(candidate => candidate.id !== id);
-        setHighlightRegions(highlightRegionsRef.current);
-        markDirty();
-        return true;
-      }
+      const index = queueRedo.current.findLastIndex(({ region }) => !steps.has(region.stepId)
+        && (!drawingToolsOnly || isDrawingToolStroke(region)) && !!ed.getShape(region.imageShapeId as TLShapeId));
+      if (index >= 0) return { index, ...queueRedo.current[index] };
+      return;
     }
-    return false;
-  }, [markDirty]);
+    const regionsById = new Map(highlightRegionsRef.current.map(region => [region.id, region]));
+    const index = queueUndo.current.findLastIndex(id => {
+      const region = regionsById.get(id);
+      if (!region) return false;
+      const step = steps.get(region.stepId);
+      if (isDrawingToolStroke(region)) return !step || matchesQueuedRegionStep(region, step);
+      return !drawingToolsOnly && !step;
+    });
+    const region = index >= 0 ? regionsById.get(queueUndo.current[index]) : undefined;
+    if (region) return { index, region, step: steps.get(region.stepId) };
+  }, []);
+
+  const applyQueueDraftHistory = useCallback((redo: boolean, drawingToolsOnly = false) => {
+    const entry = findQueueDraftHistory(redo, drawingToolsOnly);
+    if (!entry) return false;
+    const { index, region, step } = entry;
+    const regions = highlightRegionsRef.current;
+    if (redo) {
+      if (region.brush && hasBlockingBrushOverlap(region.brush, regions.filter(other => other.pageId === region.pageId && other.imageShapeId === region.imageShapeId))) {
+        setBrushError('Stroke could not be restored because it overlaps too much or overlaps Free S.');
+        return true;
+      }
+      queueRedo.current.splice(index, 1);
+      queueUndo.current.push(region.id);
+      highlightRegionsRef.current = [...regions, region];
+    } else {
+      queueUndo.current.splice(index, 1);
+      queueRedo.current.push({ region, step });
+      highlightRegionsRef.current = regions.filter(candidate => candidate.id !== region.id);
+    }
+    setBrushError('');
+    setHighlightRegions(highlightRegionsRef.current);
+    if (step) {
+      const steps = animationStepsRef.current;
+      const pageIds = editorRef.current?.getPages().map(page => page.id) ?? [];
+      const updated = redo ? insertTimelineStepOnPage(steps, step, pageIds) : steps.filter(candidate => candidate.id !== step.id);
+      animationStepsRef.current = updated;
+      setAnimationSteps(updated);
+    }
+    markDirty();
+    return true;
+  }, [findQueueDraftHistory, markDirty]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1214,7 +1292,6 @@ export default function LessonCanvas({
 
   // Re-apply animation state for RF elements after they mount (initial page load)
   // Track tldraw camera for RF viewport sync + auto-snap guide 1 on page switch
-  const lastTrackedPageRef = useRef<string | null>(null);
   useEffect(() => {
     if (!editor) return;
     let throttleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1237,7 +1314,7 @@ export default function LessonCanvas({
       }
 
       // Keep image masks aligned during playback, brush zoom and page switches.
-      if (isLocked || brushDrawing || pageChanged) {
+      if (isLocked || brushDrawing || audioSyncVisible || pageChanged) {
         if (throttleTimer) { clearTimeout(throttleTimer); throttleTimer = null; }
         const next = tldrawCameraRef.current;
         setTldrawCamera(prev => prev && next && prev.x === next.x && prev.y === next.y && prev.z === next.z ? prev : next);
@@ -1262,7 +1339,7 @@ export default function LessonCanvas({
       unsub();
       if (throttleTimer) clearTimeout(throttleTimer);
     };
-  }, [editor, isLocked, brushDrawing]);
+  }, [editor, isLocked, brushDrawing, audioSyncVisible]);
 
   // Track selected shape IDs for timeline highlighting
   const [selectedShapeIds, setSelectedShapeIds] = useState<string[]>([]);
@@ -1469,14 +1546,15 @@ export default function LessonCanvas({
 
     // Hide cursor in fullscreen — but when Quick Play is OFF, keep cursor visible during countdown
     const shouldHideCursor = isPresenting && (
-      globalAudioPlaying || (audioCountdown !== null && quickPlay)
+      globalAudioPlaying || narrationStartTimer.current !== null || (audioCountdown !== null && quickPlay)
     );
     if (shouldHideCursor) {
       document.body.classList.add('audio-playing-fullscreen');
     } else {
       document.body.classList.remove('audio-playing-fullscreen');
       // Only stop audio when EXITING fullscreen (was presenting → not presenting)
-      if (wasPresenting && !isPresenting && (globalAudioPlaying || audioCountdown !== null)) {
+      if (wasPresenting && !isPresenting && (globalAudioPlaying || narrationStartTimer.current !== null || audioCountdown !== null)) {
+        resetIntroPlayback();
         if (audioCountdownRef.current) {
           clearInterval(audioCountdownRef.current);
           audioCountdownRef.current = null;
@@ -1519,7 +1597,7 @@ export default function LessonCanvas({
       }
     }
     return () => { document.body.classList.remove('audio-playing-fullscreen'); };
-  }, [isPresenting, globalAudioPlaying, audioCountdown]);
+  }, [isPresenting, globalAudioPlaying, audioCountdown, resetIntroPlayback]);
 
   // ─── Laser stroke playback during audio auto-play ───────────────────────
   // Helper: compute camera group index from a step index
@@ -2051,13 +2129,15 @@ export default function LessonCanvas({
   }, []);
 
   const handleStepsChange = useCallback((newSteps: AnimationStep[]) => {
-    const previousIds = new Set(animationStepsRef.current.map(step => step.id));
+    const previousSteps = new Map(animationStepsRef.current.map(step => [step.id, step]));
     animationStepsRef.current = newSteps;
     setAnimationSteps(newSteps);
     const newStepIds = new Set(newSteps.map(s => s.id));
     // Delete orphaned highlight regions whose step was deleted
     setHighlightRegions(prev => {
-      const filtered = prev.filter(r => newStepIds.has(r.stepId) || (usesRegionQueue(r) && !previousIds.has(r.stepId)));
+      const filtered = prev.filter(r => newStepIds.has(r.stepId) ||
+        (usesRegionQueue(r) && !matchesQueuedRegionStep(r, previousSteps.get(r.stepId))));
+      highlightRegionsRef.current = filtered;
       return filtered.length !== prev.length ? filtered : prev;
     });
     // Remove orphaned pointer arrows whose step was deleted
@@ -2079,6 +2159,35 @@ export default function LessonCanvas({
     }
     markDirty();
   }, [isLocked]);
+
+  const deleteTimelineStroke = useCallback((id: string) => {
+    const steps = animationStepsRef.current;
+    const step = steps.find(candidate => candidate.id === id);
+    if (isLockedRef.current || !step || !isOverlayStep(step) || !strokeStepIds.has(id)) return false;
+    if (!window.confirm(`Delete this ${step.label} stroke from the canvas and both timelines?`)) return false;
+    handleStepsChange(steps.filter(candidate => candidate.id !== id));
+    setEditingHighlightId(null);
+    setHighlightedStepId(current => current === id ? null : current);
+    setAudioSyncCardId(current => current === id ? null : current);
+    setStrokeRevealRequest(current => current?.stepId === id ? null : current);
+    setGlobalAudioDurations(previous => {
+      const keys = [id, `__start_${id}`, `__merge_${id}`];
+      if (!keys.some(key => Object.hasOwn(previous, key))) return previous;
+      const next = { ...previous };
+      for (const key of keys) delete next[key];
+      return next;
+    });
+    return true;
+  }, [strokeStepIds, handleStepsChange]);
+
+  const handleMoveTimelineCard = useCallback((id: string, destination: TimelineCardDestination) => {
+    if (isLockedRef.current) return;
+    const reordered = moveTimelineCard(animationStepsRef.current, id, destination, roughModeRef.current ? undefined : helperShapeIdsRef.current);
+    if (!reordered) return;
+    animationStepsRef.current = reordered;
+    setAnimationSteps(reordered);
+    markDirty();
+  }, [markDirty]);
 
   // Delete RF nodes/edges from diagram data when removed from timeline
   const handleDeleteRfElements = useCallback((ids: string[]) => {
@@ -2750,6 +2859,25 @@ export default function LessonCanvas({
     }
   }, [editor, pageSubtitles, pageSubtitleVisible]);
 
+  // ─── Step audio helpers (Web Audio API for reliable volume control) ──────
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const audioGainRef = useRef<GainNode | null>(null);
+  const audioSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+
+  const stopStepAudio = useCallback(() => {
+    if (stepAudioTimerRef.current) {
+      cancelAnimationFrame(stepAudioTimerRef.current);
+      stepAudioTimerRef.current = null;
+    }
+    if (stepAudioRef.current) {
+      stepAudioRef.current.pause();
+      stepAudioRef.current.currentTime = 0;
+      stepAudioRef.current = null;
+    }
+    audioSourceRef.current = null;
+    audioGainRef.current = null;
+  }, []);
+
   // ─── Global Audio control callbacks ──────────────────────────────────────
   const handleGlobalAudioPlayPause = useCallback(() => {
     const audio = globalAudioRef.current;
@@ -2774,6 +2902,7 @@ export default function LessonCanvas({
   const handleGlobalAudioFileChange = useCallback(async (file: File | null) => {
     if (!file) {
       // Remove audio
+      resetIntroPlayback();
       setGlobalAudioFileName('');
       setGlobalAudioUrl(null);
       setGlobalAudioDuration(0);
@@ -2798,15 +2927,57 @@ export default function LessonCanvas({
     } catch (err) {
       console.error('Failed to upload audio:', err);
     }
-  }, [siteId, topicSlug, subtopicSlug, markDirty]);
+  }, [siteId, topicSlug, subtopicSlug, markDirty, resetIntroPlayback]);
+
+  const resetNarrationPlayback = useCallback((audio: HTMLAudioElement) => {
+    resetIntroPlayback();
+    audio.pause();
+    audio.currentTime = 0;
+    setGlobalAudioCurrentTime(0);
+    setGlobalAudioPlaying(false);
+    stopStepAudio();
+    setCurrentStep(-1);
+    setRevealedTopicPages(new Set());
+    setRevealedSubtitlePages(new Set());
+    pendingCameraStepRef.current = null;
+    const ed = editorRef.current;
+    const first = animationStepsRef.current.find(step => !excludedPagesRef.current.has(step.pageId || ''));
+    const firstPage = ed?.getPages().find(page => !excludedPagesRef.current.has(page.id));
+    const pageId = firstPage?.meta.introPage === true ? firstPage.id : first?.pageId;
+    if (ed && pageId) {
+      ed.setCurrentPage(pageId as ReturnType<Editor['getCurrentPageId']>);
+      const guide = getGuideBordersForPage(pageId)[0] || { x: 0, y: 0 };
+      setSceneCamera(ed, (first?.pageId === pageId && first.cameraPosition) || { x: -guide.x, y: -guide.y, z: 1 }, { force: true });
+      applyAnimationState(ed, animationStepsRef.current, -1);
+    }
+  }, [resetIntroPlayback, stopStepAudio, getGuideBordersForPage, applyAnimationState]);
+
+  const startNarrationAfterIntro = useCallback((audio: HTMLAudioElement, fallbackDelay: number, withMusic: boolean) => {
+    const ed = editorRef.current;
+    const page = ed?.getCurrentPage();
+    const logoId = ed && page?.meta.introPage === true && !excludedPagesRef.current.has(page.id) ? getIntroLogoEffectId(ed) : undefined;
+    if (logoId) playIntroSheen(logoId);
+    narrationStartTimer.current = setTimeout(() => {
+      narrationStartTimer.current = null;
+      if (audio !== globalAudioRef.current || !isLockedRef.current) return;
+      void audio.play().then(() => {
+        if (audio !== globalAudioRef.current || audio.paused || !isLockedRef.current) return;
+        isAudioDrivenRef.current = true;
+        setGlobalAudioPlaying(true);
+        if (withMusic && bgMusicRef.current) {
+          bgMusicRef.current.currentTime = 0;
+          bgMusicRef.current.play().catch(() => {});
+        }
+      }).catch(() => {});
+    }, logoId ? INTRO_NARRATION_DELAY_SECONDS * 1000 : fallbackDelay);
+  }, [playIntroSheen]);
 
   // ─── Audio Play with 10-sec countdown (for locked/presentation mode) ────
   const startAudioWithCountdown = useCallback(() => {
     if (!ensureRegionsQueued()) return;
-    if (!globalAudioRef.current || !globalAudioFileName) return;
-    // Reset audio to start
-    globalAudioRef.current.currentTime = 0;
-    setGlobalAudioCurrentTime(0);
+    const audio = globalAudioRef.current;
+    if (!audio || !globalAudioFileName) return;
+    resetNarrationPlayback(audio);
 
     // Force-preload all images by briefly making all shapes visible
     // This triggers tldraw to load image data for shapes that are currently hidden
@@ -2827,62 +2998,30 @@ export default function LessonCanvas({
     });
 
     // Start 10-second countdown
-    setAudioCountdown(40);
+    let remaining = 40;
+    setAudioCountdown(remaining);
     if (audioCountdownRef.current) clearInterval(audioCountdownRef.current);
     audioCountdownRef.current = setInterval(() => {
-      setAudioCountdown(prev => {
-        if (prev === null || prev <= 1) {
-          // Countdown done — start playing
-          clearInterval(audioCountdownRef.current!);
-          audioCountdownRef.current = null;
-          if (globalAudioRef.current) {
-            globalAudioRef.current.play().catch(() => {});
-            setGlobalAudioPlaying(true);
-            isAudioDrivenRef.current = true;
-          }
-          // Start background music if enabled
-          if (bgMusicRef.current && bgMusicEnabled) {
-            bgMusicRef.current.currentTime = 0;
-            bgMusicRef.current.play().catch(() => {});
-          }
-          return null;
-        }
-        return prev - 1;
-      });
+      remaining--;
+      if (remaining > 0) { setAudioCountdown(remaining); return; }
+      clearInterval(audioCountdownRef.current!);
+      audioCountdownRef.current = null;
+      setAudioCountdown(null);
+      startNarrationAfterIntro(audio, 0, bgMusicEnabled);
     }, 1000);
-  }, [globalAudioFileName, ensureRegionsQueued]);
+  }, [globalAudioFileName, ensureRegionsQueued, resetNarrationPlayback, startNarrationAfterIntro, applyAnimationState, bgMusicEnabled]);
 
   const startQuickPlay = useCallback(() => {
     if (!ensureRegionsQueued()) return;
-    if (!globalAudioRef.current || !globalAudioFileName) return;
-    globalAudioRef.current.currentTime = 0;
-    setGlobalAudioCurrentTime(0);
-    // Play restarts narration at zero; restart visual steps too, including an
-    // intro that was already previewed with the arrow keys.
-    stopStepAudio();
-    setCurrentStep(-1);
-    setRevealedTopicPages(new Set());
-    setRevealedSubtitlePages(new Set());
-    pendingCameraStepRef.current = null;
-    const ed = editorRef.current;
-    const first = animationStepsRef.current.find(step => !excludedPagesRef.current.has(step.pageId || ''));
-    if (ed && first?.pageId) {
-      ed.setCurrentPage(first.pageId as any);
-      const guide = getGuideBordersForPage(first.pageId)[0] || { x: 0, y: 0 };
-      setSceneCamera(ed, first.cameraPosition || { x: -guide.x, y: -guide.y, z: 1 }, { force: true });
-      applyAnimationState(ed, animationStepsRef.current, -1);
-    }
+    const audio = globalAudioRef.current;
+    if (!audio || !globalAudioFileName) return;
+    resetNarrationPlayback(audio);
     togglePresentation();
-    setTimeout(() => {
-      if (globalAudioRef.current) {
-        globalAudioRef.current.play().catch(() => {});
-        setGlobalAudioPlaying(true);
-        isAudioDrivenRef.current = true;
-      }
-    }, 1000);
-  }, [globalAudioFileName, togglePresentation, applyAnimationState, ensureRegionsQueued]);
+    startNarrationAfterIntro(audio, 1000, false);
+  }, [globalAudioFileName, togglePresentation, ensureRegionsQueued, resetNarrationPlayback, startNarrationAfterIntro]);
 
   const pauseGlobalAudio = useCallback(() => {
+    resetIntroPlayback();
     if (audioCountdownRef.current) {
       clearInterval(audioCountdownRef.current);
       audioCountdownRef.current = null;
@@ -2894,13 +3033,14 @@ export default function LessonCanvas({
       isAudioDrivenRef.current = false;
     }
     if (bgMusicRef.current) bgMusicRef.current.pause();
-  }, []);
+  }, [resetIntroPlayback]);
 
   // ─── Build save data helper ──────────────────────────────────────────────
   const buildSaveData = useCallback((): LessonCanvasData => {
     const doc = editor ? getSnapshot(editor.store).document : (snapshot as any)?.document;
-    const cam = editor && !isLockedRef.current ? getSceneCamera(editor) : editingCameraRef.current;
-    const editPage = editor && !isLockedRef.current ? editor.getCurrentPageId() : editingPageIdRef.current;
+    const view = audioSyncViewRef.current;
+    const cam = editor && !isLockedRef.current ? view?.camera ?? getSceneCamera(editor) : editingCameraRef.current;
+    const editPage = editor && !isLockedRef.current ? view?.pageId ?? editor.getCurrentPageId() : editingPageIdRef.current;
     return {
       version: 2,
       meta: {
@@ -2955,8 +3095,17 @@ export default function LessonCanvas({
   const autoSaveTimerRef = useRef<number | null>(null);
   const saveInFlightRef = useRef<Promise<boolean> | null>(null);
   const savedRevisionRef = useRef(initialRevision ?? null);
-  const saveConflictRef = useRef(false);
-  const [saveConflict, setSaveConflict] = useState(false);
+  const recoveryIdRef = useRef(initialRecoveryId);
+  const [recoveryId, setRecoveryId] = useState(initialRecoveryId);
+  const savedBaseRevisionRef = useRef(initialSavedRevision ?? null);
+  const recoveryReadGeneration = useRef(0);
+  const [recoveryDrafts, setRecoveryDrafts] = useState<{ id: string; updatedAt: number }[]>([]);
+  const [showRecoveryDrafts, setShowRecoveryDrafts] = useState(false);
+  const [recoveryError, setRecoveryError] = useState('');
+  const [switchingRecovery, setSwitchingRecovery] = useState(false);
+  const switchingRecoveryRef = useRef(false);
+  const canvasSaveChannel = useRef<BroadcastChannel | null>(null);
+  const recoveryQuery = new URLSearchParams({ siteId, topicSlug, subtopicSlug }).toString();
   const [lastSavedAt, setLastSavedAt] = useState<Date | null>(null);
   const [autoSaveHealthy, setAutoSaveHealthy] = useState(true);
   const subTopicLabelsRef = useRef(subTopicLabels);
@@ -2990,10 +3139,11 @@ export default function LessonCanvas({
   const pageSubtitleVisibleRef = useRef(pageSubtitleVisible);
   pageSubtitleVisibleRef.current = pageSubtitleVisible;
 
-  const buildDiskSaveData = useCallback((ed: Editor): LessonCanvasData => {
+  const buildDiskSaveData = useCallback((ed: Editor, keepStepAudio = false): LessonCanvasData => {
     const doc = getSnapshot(ed.store).document;
-    const cam = isLockedRef.current ? editingCameraRef.current : getSceneCamera(ed);
-    const editPage = isLockedRef.current ? editingPageIdRef.current : ed.getCurrentPageId();
+    const view = audioSyncViewRef.current;
+    const cam = isLockedRef.current ? editingCameraRef.current : view?.camera ?? getSceneCamera(ed);
+    const editPage = isLockedRef.current ? editingPageIdRef.current : view?.pageId ?? ed.getCurrentPageId();
     const data: LessonCanvasData = {
       version: 2,
       meta: {
@@ -3043,7 +3193,7 @@ export default function LessonCanvas({
     };
 
     // Strip audio base64 data
-    if (data.animationSteps) {
+    if (!keepStepAudio) {
       data.animationSteps = data.animationSteps.map((s: any) => {
         if (s.audio?.data) return { ...s, audio: { ...s.audio, data: '' } };
         return s;
@@ -3053,71 +3203,158 @@ export default function LessonCanvas({
     return data;
   }, [siteId, topicSlug, subtopicSlug, subtopicTitle, initialData, bwMode]);
 
+  const refreshRecoveryDrafts = useCallback(async () => {
+    const generation = ++recoveryReadGeneration.current;
+    try {
+      const response = await fetch(`/__canvas-recovery?${recoveryQuery}`, { cache: 'no-store' });
+      if (!response.ok) return;
+      const drafts = await response.json();
+      if (generation === recoveryReadGeneration.current && Array.isArray(drafts)) setRecoveryDrafts(drafts);
+    } catch { /* The current editor can still save if the draft list is unavailable. */ }
+  }, [recoveryQuery]);
+
   const saveCanvas = useCallback(async (force = false): Promise<boolean> => {
     while (saveInFlightRef.current) {
       if (!await saveInFlightRef.current) return false;
       force = false;
     }
     const ed = editorRef.current;
-    if (!ed || !canvasReadyRef.current || saveConflictRef.current) return false;
+    if (!ed || !canvasReadyRef.current) return false;
     if (!force && !isDirtyRef.current) return true;
-    const data = buildDiskSaveData(ed);
+    const hadEdits = isDirtyRef.current;
+    const draftId = recoveryIdRef.current;
+    const data = buildDiskSaveData(ed, !!draftId);
+    const recoveryAudio = !draftId && hadEdits ? animationStepsRef.current.flatMap(step =>
+      step.audio?.data ? [[step.id, step.audio.data]] : []) : undefined;
     isDirtyRef.current = false;
     const save = fetch('/__save-canvas', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ siteId, topicSlug, subtopicSlug, data, expectedRevision: savedRevisionRef.current }),
-    }).then(response => {
+      body: JSON.stringify({ siteId, topicSlug, subtopicSlug, data, expectedRevision: savedRevisionRef.current,
+        draftId, conflictDraftId: hadEdits ? crypto.randomUUID() : undefined, recoveryAudio }),
+    }).then(async response => {
+      let revision = response.headers.get(CANVAS_REVISION_HEADER);
       if (response.status === 409) {
-        saveConflictRef.current = true;
-        setSaveConflict(true);
+        const conflict = await response.json();
+        if (hadEdits && typeof conflict.recoveryId === 'string' && typeof conflict.draftRevision === 'string') {
+          recoveryIdRef.current = conflict.recoveryId;
+          setRecoveryId(conflict.recoveryId);
+          savedBaseRevisionRef.current = conflict.savedRevision ?? null;
+          revision = conflict.draftRevision;
+          void refreshRecoveryDrafts();
+          canvasSaveChannel.current?.postMessage('recovery');
+        } else if (!hadEdits && onOpenCanvasVersion) {
+          return onOpenCanvasVersion(draftId, () => !isDirtyRef.current);
+        } else {
+          throw new Error('Could not save a recovery draft.');
+        }
+      } else if (!response.ok) {
+        throw new Error('Canvas save failed.');
       }
-      if (!response.ok) throw new Error('Canvas save failed.');
-      const revision = response.headers.get(CANVAS_REVISION_HEADER);
       if (initialRevision !== undefined && !revision) throw new Error('The save response has no revision.');
       savedRevisionRef.current = revision ?? savedRevisionRef.current;
       setLastSavedAt(new Date());
       setAutoSaveHealthy(true);
+      setRecoveryError('');
       if (!isDirtyRef.current) setIsSaved(true);
+      if (!recoveryIdRef.current && revision) canvasSaveChannel.current?.postMessage('saved');
       return true;
     }).catch(() => {
       setAutoSaveHealthy(false);
-      markDirty();
+      if (hadEdits || isDirtyRef.current) markDirty();
       return false;
     }).finally(() => {
       saveInFlightRef.current = null;
     });
     saveInFlightRef.current = save;
     return save;
-  }, [siteId, topicSlug, subtopicSlug, initialRevision, buildDiskSaveData, markDirty]);
+  }, [siteId, topicSlug, subtopicSlug, initialRevision, buildDiskSaveData, markDirty, onOpenCanvasVersion, refreshRecoveryDrafts]);
 
   useEffect(() => {
     const interval = window.setInterval(() => {
-      if (isDirtyRef.current && !saveInFlightRef.current) void saveCanvas();
+      if (isDirtyRef.current && !saveInFlightRef.current && !switchingRecoveryRef.current) void saveCanvas();
     }, 2000);
     autoSaveTimerRef.current = interval;
     return () => clearInterval(interval);
   }, [saveCanvas]);
 
-  // ─── Step audio helpers (Web Audio API for reliable volume control) ──────
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const audioGainRef = useRef<GainNode | null>(null);
-  const audioSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const canRefreshSavedCanvas = useRef(false);
+  canRefreshSavedCanvas.current = isLocked && !isPresenting && !globalAudioPlaying && currentStep < 0 &&
+    !animationSteps.some(step => step.audio?.data);
+  useEffect(() => {
+    if (!onOpenCanvasVersion) return;
+    let checking = false;
+    let active = true;
+    const canOpen = () => active && canvasReadyRef.current && canRefreshSavedCanvas.current && !isDirtyRef.current &&
+      !saveInFlightRef.current && !recoveryIdRef.current && !switchingRecoveryRef.current && narrationStartTimer.current === null;
+    const checkSavedVersion = async () => {
+      if (!canOpen() || checking) return;
+      const previousRevision = savedRevisionRef.current;
+      const canReload = () => canOpen() && savedRevisionRef.current === previousRevision;
+      checking = true;
+      try {
+        const response = await fetch(`/__load-canvas?${recoveryQuery}`, { method: 'HEAD', cache: 'no-store' });
+        if (response.ok && response.headers.get(CANVAS_REVISION_HEADER) !== previousRevision && canReload()) {
+          await onOpenCanvasVersion(undefined, canReload);
+        }
+      } catch { /* Leave the current canvas open when the disk cannot be read. */ }
+      finally { checking = false; }
+    };
+    const onFocus = () => { void refreshRecoveryDrafts(); void checkSavedVersion(); };
+    void refreshRecoveryDrafts();
+    window.addEventListener('focus', onFocus);
+    const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(`lesson-canvas:${recoveryQuery}`) : null;
+    canvasSaveChannel.current = channel;
+    if (channel) channel.onmessage = event => {
+      if (event.data === 'recovery') void refreshRecoveryDrafts();
+      if (event.data === 'saved') void checkSavedVersion();
+    };
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onFocus);
+      channel?.close();
+      canvasSaveChannel.current = null;
+    };
+  }, [onOpenCanvasVersion, recoveryQuery, refreshRecoveryDrafts]);
 
-  const stopStepAudio = useCallback(() => {
-    if (stepAudioTimerRef.current) {
-      cancelAnimationFrame(stepAudioTimerRef.current);
-      stepAudioTimerRef.current = null;
+  const changeRecoveryVersion = async (target: string) => {
+    if (!onOpenCanvasVersion || switchingRecoveryRef.current) return;
+    if (target === 'restore' && !window.confirm('Use this draft as the saved lesson? The current saved lesson will be kept as its previous version.')) return;
+    switchingRecoveryRef.current = true;
+    setSwitchingRecovery(true);
+    setRecoveryError('');
+    try {
+      if (!await saveCanvas() || isDirtyRef.current) throw new Error('Wait for your current changes to save, then try again.');
+      if (target === 'restore') {
+        const draftId = recoveryIdRef.current;
+        if (!draftId) return;
+        const response = await fetch(`/__canvas-recovery?${recoveryQuery}&id=${encodeURIComponent(draftId)}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expectedRevision: savedBaseRevisionRef.current, expectedDraftRevision: savedRevisionRef.current }),
+        });
+        if (response.status === 409) throw new Error('A newer version was saved. Open the saved version to review it before restoring the draft.');
+        const revision = response.headers.get(CANVAS_REVISION_HEADER);
+        if (!response.ok || !revision) throw new Error('Could not restore the draft. Both copies are still available.');
+        savedRevisionRef.current = revision;
+        recoveryIdRef.current = undefined;
+        setRecoveryId(undefined);
+        setShowRecoveryDrafts(false);
+        setRecoveryDrafts(previous => previous.filter(draft => draft.id !== draftId));
+        void refreshRecoveryDrafts();
+        canvasSaveChannel.current?.postMessage('saved');
+        canvasSaveChannel.current?.postMessage('recovery');
+      } else if (!await onOpenCanvasVersion(target === 'saved' ? undefined : target, () => !isDirtyRef.current)) {
+        throw new Error('Wait for your current changes to save, then try again.');
+      }
+    } catch (error) {
+      setRecoveryError(error instanceof Error ? error.message : 'Could not open the requested version.');
+    } finally {
+      switchingRecoveryRef.current = false;
+      setSwitchingRecovery(false);
     }
-    if (stepAudioRef.current) {
-      stepAudioRef.current.pause();
-      stepAudioRef.current.currentTime = 0;
-      stepAudioRef.current = null;
-    }
-    audioSourceRef.current = null;
-    audioGainRef.current = null;
-  }, []);
+  };
 
+  // ─── Step audio helpers ───────────────────────────────────────────────────
   const playStepAudio = useCallback((step: { audio?: { data: string; startTime: number; endTime: number; loop: boolean; volume: number } }) => {
     stopStepAudio();
     if (!step.audio || !step.audio.data) return;
@@ -3286,6 +3523,7 @@ export default function LessonCanvas({
   const toggleLock = useCallback(() => {
     if (!editor || !canvasReadyRef.current) return;
     if (isLocked) {
+      resetIntroPlayback();
       document.querySelectorAll('style#editor-ready-hide, style#page-switch-hide, style#page-jump-hide').forEach(style => style.remove());
       editor.stopCameraAnimation();
       editor.setCameraOptions({ isLocked: false });
@@ -3344,6 +3582,7 @@ export default function LessonCanvas({
         setAudioCountdown(null);
       }
     } else {
+      restoreAudioSyncView(editor);
       editor.updateInstanceState({ isReadonly: false });
       // Restore all saved move/teleport positions before locking
       for (const records of Object.values(moveOriginalPositionsRef.current)) {
@@ -3412,7 +3651,7 @@ export default function LessonCanvas({
       setShowGlobalTimeline(false);
       // Do NOT auto-play audio — user clicks Play button manually
     }
-  }, [isLocked, editor, animationSteps, applyAnimationState, stopStepAudio]);
+  }, [isLocked, editor, animationSteps, applyAnimationState, stopStepAudio, resetIntroPlayback, restoreAudioSyncView]);
 
   // Camera nudge — only for completely off-screen elements
   const ensureShapesVisible = useCallback((shapeIds: string[]) => {
@@ -3462,6 +3701,17 @@ export default function LessonCanvas({
 
   const goNext = useCallback(() => {
     if (!editor || !isLocked || !ensureRegionsQueued()) return;
+    if (narrationStartTimer.current !== null) return;
+    if (currentStep === -1 && !globalAudioPlayingRef.current && editor.getCurrentPage().meta.introPage === true &&
+        !excludedPagesRef.current.has(editor.getCurrentPageId())) {
+      const logoId = getIntroLogoEffectId(editor);
+      if (logoId && !introSheenRef.current) {
+        playIntroSheen(logoId);
+        return;
+      }
+      const sheen = introSheenRef.current;
+      if (sheen && performance.now() - sheen.startedAt < INTRO_ELECTRIC_SECONDS * 1000) return;
+    }
     const pid = editor.getCurrentPageId() as string;
     const tMode = pageTopicModesRef.current[pid];
     const sMode = pageSubtitleModesRef.current[pid];
@@ -3675,7 +3925,7 @@ export default function LessonCanvas({
     while (nextStep < animationSteps.length &&
            ((animationSteps[nextStep].animation === 'none' &&
            (animationSteps[nextStep].action || 'enter') === 'enter') ||
-           (isAudioDrivenRef.current && (globalAudioDurationsRef.current[animationSteps[nextStep].id] ?? 3) <= 0))) {
+           (isAudioDrivenRef.current && (globalAudioDurationsRef.current[animationSteps[nextStep].id] ?? DEFAULT_DURATION) <= 0))) {
       // For audio-driven 0-duration steps, make them visible immediately
       if (isAudioDrivenRef.current && animationSteps[nextStep].animation !== 'none') {
         applyAnimationState(editor!, animationSteps, nextStep);
@@ -3729,14 +3979,16 @@ export default function LessonCanvas({
         .join('\n');
       document.head.appendChild(hideStyle);
 
-      editor.setCameraOptions({ isLocked: false });
-      editor.setCurrentPage(step.pageId as any);
-
-      // Set camera immediately after page switch — BEFORE any paint
-      // This prevents the flash of tldraw's internal per-page camera
-      if (step.cameraPosition) {
-        setSceneCamera(editor, step.cameraPosition, { force: true });
-      }
+      const guide = sceneLayoutRef.current ? getActiveGuideForPage(targetPid) : undefined;
+      const entryCamera = step.cameraPosition ?? (guide && { x: -guide.x, y: -guide.y, z: 1 });
+      // This transition supplies its own camera. The session listener should
+      // keep it instead of snapping to the editing guide after the page change.
+      lastTrackedPageRef.current = targetPid;
+      editor.run(() => {
+        editor.setCameraOptions({ isLocked: false });
+        editor.setCurrentPage(targetPid as ReturnType<Editor['getCurrentPageId']>);
+        if (entryCamera) setSceneCamera(editor, entryCamera, { force: true });
+      });
 
       // Now apply proper animation state and remove the blanket hide
       requestAnimationFrame(() => {
@@ -3749,9 +4001,6 @@ export default function LessonCanvas({
           hideStyle.remove();
           // Target page has virtual steps — auto-reveal the first one during page switch
           editor.setCameraOptions({ isLocked: true });
-          if (step.cameraPosition) {
-            setSceneCamera(editor, step.cameraPosition, { force: true });
-          }
           // Auto-reveal topic if it needs animate, otherwise auto-reveal subtitle
           if (targetTopicNeedsStep) {
             setRevealedTopicPages(prev => new Set(prev).add(targetPid));
@@ -3768,7 +4017,6 @@ export default function LessonCanvas({
               return;
             }
             editor.setCameraOptions({ isLocked: true });
-            handleCamera();
             // Mount the image's glass in the same commit, then prime both
             // entrance animations before either can be painted on the page.
             flushSync(() => setCurrentStep(nextStep));
@@ -3785,7 +4033,11 @@ export default function LessonCanvas({
 
     // Check if camera will move — if so, delay the step animation
     const currentCam = getSceneCamera(editor);
-    const stepCam = step.cameraPosition;
+    // The camera recorded while drawing an overlay can differ slightly from
+    // the image's playback framing. Only use it to switch to a different guide.
+    const stepCam = sceneLayoutRef.current && step.cameraPosition && isOverlayStep(step) &&
+      isSameSceneGuide(currentCam, step.cameraPosition, getGuideBordersForPage(editor.getCurrentPageId()))
+      ? undefined : step.cameraPosition;
     const cameraWillMove = stepCam && (
       Math.abs(currentCam.x - stepCam.x) > 1 ||
       Math.abs(currentCam.y - stepCam.y) > 1 ||
@@ -3821,19 +4073,19 @@ export default function LessonCanvas({
           // Skip CSS animation for Highlight/Mask steps — their visibility is managed by overlay divs
           const isHighlightStep = isOverlayStep(step);
           // Play sound for Paint B&W reveal (skip for swipe — swipe plays its own sound)
-          if (step.label === 'Paint B&W' || step.label === 'Mask' || step.label === PAINT_BW_NO_BLUR_LABEL) {
+          if (step.label === 'Paint B&W' || step.label === 'Mask') {
             const isSwipeStep = highlightRegions.some(r => r.stepId === step.id && r.type === 'mask' && r.revealType === 'swipe' && r.path && r.path.length > 2);
             if (!isSwipeStep) {
               try { const a = new Audio('/sounds/border_animation.mp3'); a.volume = 0.7; a.play().catch(() => {}); } catch {}
             }
           }
           // Play sound for Highlight reveal
-          if (step.label === 'Highlight' || step.label === BRUSH_HIGHLIGHT_LABEL) {
-            playTimedRegionSound({ file: 'highlight_line.mp3', volume: step.label === BRUSH_HIGHLIGHT_LABEL ? BRUSH_HIGHLIGHT_SOUND_VOLUME : .2 });
+          if (step.label === 'Highlight') {
+            playTimedRegionSound({ file: 'highlight_line.mp3', volume: .2 });
           }
           // When audio-driven, respect audio duration for animation speed
           if (isAudioDrivenRef.current) {
-            const audioDur = globalAudioDurationsRef.current[step.id] ?? 3;
+            const audioDur = globalAudioDurationsRef.current[step.id] ?? DEFAULT_DURATION;
             if (audioDur <= 0) {
               // Duration 0 → instant preload, no animation
             } else {
@@ -3944,18 +4196,19 @@ export default function LessonCanvas({
 
     function handleCamera() {
       // Camera movement — skip if already at the captured position
-      if (step.cameraPosition) {
-        const savedCam = applyZoomToShapes(step.shapeIds, step.duration, editor!, step.cameraPosition);
+      if (stepCam) {
+        const savedCam = applyZoomToShapes(step.shapeIds, step.duration, editor!, stepCam);
         if (savedCam) {
           zoomSavedCamerasRef.current[step.id] = savedCam;
         }
       }
     }
 
-  }, [editor, isLocked, currentStep, animationSteps, shapeAnimations, ensureShapesVisible, applyAnimationState, playStepAudio, playPageCountdownSound, playGlowSound, revealedTopicPages, revealedSubtitlePages, ensureRegionsQueued]);
+  }, [editor, isLocked, currentStep, animationSteps, shapeAnimations, ensureShapesVisible, applyAnimationState, playStepAudio, playPageCountdownSound, playGlowSound, revealedTopicPages, revealedSubtitlePages, ensureRegionsQueued, playIntroSheen]);
 
   const goPrevious = useCallback(() => {
     if (!editor || !isLocked || !ensureRegionsQueued()) return;
+    if (narrationStartTimer.current !== null) return;
 
     const pid = editor.getCurrentPageId() as string;
     const tMode = pageTopicModesRef.current[pid];
@@ -4823,18 +5076,18 @@ export default function LessonCanvas({
     window.location.reload();
   }, []);
 
-  const downloadCanvas = useCallback((draft = false) => {
+  const downloadCanvas = useCallback(() => {
     if (!editor) return;
-    const data = draft ? buildDiskSaveData(editor) : buildSaveData();
+    const data = buildSaveData();
     const json = JSON.stringify(data, null, 2);
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = window.document.createElement('a');
     a.href = url;
-    a.download = `lesson-${topicSlug}-${subtopicSlug}${draft ? '-unsaved' : ''}.json`;
+    a.download = `lesson-${topicSlug}-${subtopicSlug}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  }, [editor, topicSlug, subtopicSlug, buildSaveData, buildDiskSaveData]);
+  }, [editor, topicSlug, subtopicSlug, buildSaveData]);
   const handleExport = useCallback(() => {
     if (ensureRegionsQueued()) downloadCanvas();
   }, [downloadCanvas, ensureRegionsQueued]);
@@ -5328,14 +5581,21 @@ export default function LessonCanvas({
           setActiveGuideMap(data.activeGuideMap || {});
           setGuideBordersMap(data.guideBordersMap || (data.guideBorders ? { '_default': data.guideBorders } : {}));
           setGuideCountMap(data.guideCountMap || (data.guideCount ? { '_default': data.guideCount } : {}));
-          if (data.animationSteps) setAnimationSteps(data.animationSteps.map(normalizeGlowStep));
+          const importedSteps = data.animationSteps?.map(normalizeGlowStep);
+          const steps = importedSteps && withoutIntroBrandingSteps(importedSteps);
+          if (steps) setAnimationSteps(steps);
           setHighlightRegions(data.highlightRegions ?? []);
           setBrushMode(null);
           queueUndo.current = [];
           queueRedo.current = [];
           setShowQueueReview(false);
           setBrushError('');
-          if (data.subTopicLabels) setSubTopicLabels(data.subTopicLabels);
+          if (data.subTopicLabels) {
+            const pageIds = editor?.getPages().map(page => page.id) ?? [];
+            setSubTopicLabels(steps && importedSteps && steps !== importedSteps
+              ? rebaseIntroLabels(data.subTopicLabels, pageIds, pageIds, importedSteps, steps)
+              : data.subTopicLabels);
+          }
           if (data.shapeAnimations) setShapeAnimations(data.shapeAnimations);
           if (data.diagramData) {
             setDiagramData(data.diagramData as DiagramData);
@@ -5365,13 +5625,14 @@ export default function LessonCanvas({
     }
     return times;
   }, [editor, animationSteps, globalAudioDurations, pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes, roughMode]);
-  const introPlayback = useIntroPlayback({ locked: isLocked, steps: animationSteps, currentStep, audioPlaying: globalAudioPlaying, audioRef: globalAudioRef, getAudioStarts: getIntroAudioStarts });
-  const addQueueDraft = (region: HighlightRegion) => {
+  const introPlayback = useIntroPlayback({ locked: isLocked, steps: animationSteps, currentStep, audioPlaying: globalAudioPlaying, audioRef: globalAudioRef, getAudioStarts: getIntroAudioStarts, sheen: introSheen });
+  const addStroke = (region: HighlightRegion) => {
     setBrushError('');
     queueUndo.current.push(region.id);
     queueRedo.current = [];
     highlightRegionsRef.current = [...highlightRegionsRef.current, region];
     setHighlightRegions(highlightRegionsRef.current);
+    if (DRAWING_HISTORY_LABELS.has(queuedRegionStep(region).label)) queueRegion(region);
     markDirty();
   };
 
@@ -5391,7 +5652,7 @@ export default function LessonCanvas({
         ? { type: 'highlight', color: highlightColor }
         : { type: 'mask', color: '#1a1a1a', revealType: 'swipe' }),
     };
-    addQueueDraft(region);
+    addStroke(region);
   };
 
   const queueRegion = (region: HighlightRegion) => {
@@ -5407,14 +5668,7 @@ export default function LessonCanvas({
       ...queuedRegionStep(currentRegion), action: 'enter', animation: 'appear',
       cameraPosition: getSceneCamera(editor),
     };
-    let index = steps.findLastIndex(candidate => candidate.pageId === step.pageId) + 1;
-    if (index === 0) {
-      const pages = editor.getPages();
-      const followingPages = new Set<string>(pages.slice(pages.findIndex(page => page.id === step.pageId) + 1).map(page => page.id));
-      const firstLaterStep = steps.findIndex(candidate => candidate.pageId && followingPages.has(candidate.pageId));
-      index = firstLaterStep === -1 ? steps.length : firstLaterStep;
-    }
-    const updated = [...steps.slice(0, index), step, ...steps.slice(index)];
+    const updated = insertTimelineStepOnPage(steps, step, editor.getPages().map(page => page.id));
     if (existingStep) {
       highlightRegionsRef.current = highlightRegionsRef.current.map(candidate => candidate.id === currentRegion.id ? { ...candidate, stepId } : candidate);
       setHighlightRegions(highlightRegionsRef.current);
@@ -5428,6 +5682,7 @@ export default function LessonCanvas({
   const queueChoices = !isLocked && brushMode === 'queue' && queueChoiceIds.length
     ? pendingRegions.filter(region => region.pageId === editor?.getCurrentPageId() && queueChoiceIds.includes(region.id))
     : [];
+  const showDrawingHistory = !isLocked && (brushMode === 'draw-highlight' || freehandMaskDrawing === 'glow' || freehandMaskDrawing === 'swipe-no-blur');
   const pagesInOverlay = sceneLayout || !showSidebar;
   const pagesPanel = (
     <PagePanel
@@ -5466,22 +5721,141 @@ export default function LessonCanvas({
     </div>
   );
 
+  const audioSyncStep = audioSyncVisible && audioSyncCardId ? animationSteps[stepIndexById.get(audioSyncCardId) ?? -1] : undefined;
+  const audioSyncPageId = editor && audioSyncStep ? getAudioSyncPage(editor, audioSyncStep, highlightRegions, pointerArrows) : undefined;
+  const previewPageId = editor?.getCurrentPageId();
+  const canSelectTimelineStroke = !isLocked && !isPresenting && !showLaserTimeline && (canvasMode === 'reveal' || audioSyncVisible) &&
+    !brushMode && !highlightDrawing && !maskDrawing && !freehandMaskDrawing && !pointerPlacing && !pickingDestinationForStep;
+  const selectableTimelineStrokes = canSelectTimelineStroke && previewPageId
+    ? (regionsByPage.get(previewPageId) ?? []).filter(region => {
+      const step = animationSteps[stepIndexById.get(region.stepId) ?? -1];
+      return !!step && !pendingRegionIds.has(region.id) && (audioSyncVisible || isMainTimelineCard(step, roughMode ? undefined : helperShapeIds));
+    }) : [];
+  const revealStrokeInTimeline = (stepId: string) => {
+    if (audioSyncVisible) {
+      setAudioSyncCardId(stepId);
+      setStrokeRevealRequest({ stepId, timeline: 'audio' });
+      return;
+    }
+    const step = animationSteps[stepIndexById.get(stepId) ?? -1];
+    if (!step || !editor) return;
+    const pageId = step.pageId || 'page:page';
+    const page = editor.getPages().find(page => page.id === pageId);
+    if (page && page.id !== editor.getCurrentPageId()) editor.setCurrentPage(page.id);
+    setMainTimeline('open');
+    setHighlightedStepId(stepId);
+    setStrokeRevealRequest({ stepId, timeline: 'main' });
+  };
+  const audioSyncPages = audioSyncVisible ? editor?.getPages() : undefined;
+  const audioSyncOtherPage = audioSyncPages && audioSyncPageId && audioSyncPageId !== previewPageId
+    ? audioSyncPages.find(page => page.id === audioSyncPageId) : undefined;
+  const audioSyncBounds = editor && previewPageId && audioSyncStep && !audioSyncOtherPage
+    ? getAudioSyncBounds(editor, audioSyncStep, highlightRegions, pointerArrows) : [];
+  const audioSyncDiagramIds = audioSyncStep && !audioSyncOtherPage ? audioSyncShapeIds(audioSyncStep).filter(isRfId) : [];
+  const focusedBounds = audioSyncBounds[0];
+  const previewGuide = audioSyncDocked && previewPageId && (
+    (focusedBounds && getGuideBordersForPage(previewPageId).find(guide => {
+      const x = focusedBounds.x + focusedBounds.w / 2 - guide.x;
+      const y = focusedBounds.y + focusedBounds.h / 2 - guide.y;
+      return x >= 0 && x < SCENE.width && y >= 0 && y < SCENE.height;
+    })) || getActiveGuideForPage(previewPageId)
+  );
+  const previewGuideX = previewGuide ? previewGuide.x : 0;
+  const previewGuideY = previewGuide ? previewGuide.y : 0;
+  useLayoutEffect(() => {
+    if (!editor || !previewPageId) return;
+    if (!audioSyncDocked && !audioSyncViewRef.current) return;
+    editor.updateViewportScreenBounds(editor.getContainer());
+    if (audioSyncDocked) {
+      audioSyncViewRef.current ??= { pageId: previewPageId, camera: getSceneCamera(editor) };
+      setSceneCamera(editor, { x: -previewGuideX, y: -previewGuideY, z: 1 }, { force: true });
+    } else {
+      restoreAudioSyncView(editor);
+    }
+    const current = editor.getCamera();
+    setTldrawCamera(previous => previous?.x === current.x && previous.y === current.y && previous.z === current.z ? previous : current);
+  }, [audioSyncDocked, editor, previewPageId, previewGuideX, previewGuideY, restoreAudioSyncView]);
+
+  const audioSyncTimeline = audioSyncVisible && (
+    <GlobalAudioTimeline
+      steps={animationSteps}
+      onMoveCard={handleMoveTimelineCard}
+      strokeStepIds={strokeStepIds}
+      onDeleteStroke={deleteTimelineStroke}
+      hiddenShapeIds={roughMode ? undefined : helperShapeIds}
+      audioDurations={globalAudioDurations}
+      onDurationsChange={durations => { setGlobalAudioDurations(durations); markDirty(); }}
+      audioFileUrl={globalAudioUrl}
+      onAudioFileChange={handleGlobalAudioFileChange}
+      isPlaying={globalAudioPlaying}
+      onPlayPause={handleGlobalAudioPlayPause}
+      currentTime={globalAudioCurrentTime}
+      duration={globalAudioDuration}
+      onSeek={handleGlobalAudioSeek}
+      editor={editor}
+      diagramData={diagramData}
+      selectedShapeIds={selectedShapeIds}
+      selectedCardId={audioSyncCardId}
+      strokeRevealRequest={strokeRevealRequest?.timeline === 'audio' ? strokeRevealRequest : null}
+      onSelectCard={id => { setStrokeRevealRequest(null); setAudioSyncCardId(id); }}
+      targetPage={audioSyncOtherPage && audioSyncPages ? {
+        name: getAudioSyncPageLabel(audioSyncPages, audioSyncOtherPage.id) ?? audioSyncOtherPage.name,
+        current: previewPageId && getAudioSyncPageLabel(audioSyncPages, previewPageId),
+        goTo: () => editor?.setCurrentPage(audioSyncOtherPage.id),
+      } : undefined}
+      docked={audioSyncDocked}
+      pageTopicVisible={pageTopicVisible}
+      pageSubtitleVisible={pageSubtitleVisible}
+      pageTopics={pageTopics}
+      pageSubtitles={pageSubtitles}
+      pageTopicModes={pageTopicModes}
+      pageSubtitleModes={pageSubtitleModes}
+    />
+  );
+
   if (snapshotLoadFailed) {
-    return <div className="flex h-[calc(100vh-78px)] flex-col items-center justify-center gap-3 text-sm text-slate-200" role="alert">
+    return <div className="flex h-dvh flex-col items-center justify-center gap-3 text-sm text-slate-200" role="alert">
       <p>Could not open the saved lesson.</p>
       <button type="button" className="rounded border border-slate-600 px-3 py-1.5" onClick={() => window.location.reload()}>Retry</button>
     </div>;
   }
 
   return (
-    <div className={`w-full ${isPresenting ? 'h-screen' : 'h-[calc(100vh-78px)]'} flex flex-col overflow-hidden ${bwMode ? 'bw-theme' : ''}`}
+    <div className={`relative flex h-dvh w-full flex-col overflow-hidden ${bwMode ? 'bw-theme' : ''}`}
       style={sceneLayout && isPresenting ? { position: 'fixed', inset: 0, zIndex: 60, height: '100dvh', background: '#08090B' } : undefined}>
+      {isPresenting && fullscreenFallback && (
+        <button type="button" onClick={togglePresentation}
+          className="absolute right-2 top-2 z-[100000] flex items-center gap-2 rounded-lg border border-blue-500/30 bg-[#101214] px-3 py-2 text-xs text-blue-200 hover:bg-[#182231]">
+          <Minimize className="h-4 w-4" aria-hidden="true" />Exit presentation
+        </button>
+      )}
       {videoExportPayload && <VideoExportDialog payload={videoExportPayload} onClose={() => setVideoExportPayload(null)} />}
-      {saveConflict && (
-        <div role="alert" className="flex flex-wrap items-center gap-3 border-b border-amber-500/40 bg-amber-950 px-4 py-2 text-sm text-amber-100">
-          <span>A newer save is on disk. Download your current edits before reopening the lesson.</span>
-          <button type="button" className="rounded border border-amber-500/60 px-2 py-1" onClick={() => downloadCanvas(true)}>Download current edits</button>
-        </div>
+      {!isPresenting && onOpenCanvasVersion && (recoveryId || recoveryDrafts.length > 0 || recoveryError) && (
+        <aside aria-label="Lesson recovery" className="absolute right-3 top-16 z-[70] max-w-[calc(100%-1.5rem)] rounded-lg border border-amber-400/30 bg-[#17141b]/95 px-2.5 py-1.5 text-xs text-amber-100 shadow-lg">
+          {recoveryId ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span role="status">{switchingRecovery ? 'Checking versions…' : isSaved ? 'Recovery draft saved' : 'Editing recovery draft'}</span>
+              <button type="button" disabled={switchingRecovery} onClick={() => void changeRecoveryVersion('saved')} className="rounded border border-white/20 px-2 py-1 disabled:opacity-50">Open saved version</button>
+              <button type="button" disabled={switchingRecovery} onClick={() => void changeRecoveryVersion('restore')} className="rounded border border-amber-400/40 px-2 py-1 disabled:opacity-50">Use draft as saved version</button>
+            </div>
+          ) : (
+            <button type="button" aria-expanded={showRecoveryDrafts} onClick={() => { setShowRecoveryDrafts(show => !show); void refreshRecoveryDrafts(); }} className="flex items-center gap-1 px-1 py-0.5">
+              Recover draft <ChevronLeft aria-hidden="true" className={`h-3 w-3 ${showRecoveryDrafts ? '-rotate-90' : ''}`} />
+            </button>
+          )}
+          {showRecoveryDrafts && !recoveryId && (
+            <ul className="mt-1 max-h-44 space-y-1 overflow-auto">
+              {recoveryDrafts.map(draft => (
+                <li key={draft.id}>
+                  <button type="button" disabled={switchingRecovery} onClick={() => void changeRecoveryVersion(draft.id)} className="w-full rounded px-1.5 py-1 text-left hover:bg-white/10 disabled:opacity-50">
+                    Review draft from {new Date(draft.updatedAt).toLocaleString()}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {recoveryError && <p role="alert" className="mt-1 max-w-xs text-amber-100">{recoveryError}</p>}
+        </aside>
       )}
       {/* Dynamic style to hide toggled-off toolbar buttons */}
       {hiddenTools.size > 0 && (
@@ -5491,10 +5865,10 @@ export default function LessonCanvas({
       <RecordingGuide visible={!sceneLayout && isPresenting && isLocked && currentStep === -1 && revealedTopicPages.size === 0 && !(roughMode && audioNotesMode && canvasSplitEnabled) && !quickPlay} />
       {/* ─── Main Toolbar ─────────────────────────────────────────────── */}
       {!isPresenting && (
-      <div className="flex items-center px-4 py-3 border-b border-white/[0.12] flex-shrink-0 min-w-0" style={{ background: '#0B0D0F', boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.04)' }}>
+      <div className="flex min-w-0 shrink-0 items-center border-b border-white/[0.12] px-2 py-3 sm:px-4" style={{ background: '#0B0D0F', boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.04)' }}>
         {/* Fixed left: Back + title (title hidden when unlocked for more button space) */}
-        <div className="flex items-center gap-3 flex-shrink-0 mr-3" style={{ maxWidth: isLocked ? undefined : undefined }}>
-          <Link to={backPath} className="flex items-center gap-1.5 text-slate-300 hover:text-blue-400 text-sm transition-colors whitespace-nowrap" onClick={(e) => {
+        <div className={`mr-2 flex items-center gap-3 sm:mr-3 ${isLocked ? 'min-w-0 max-w-[45%]' : 'shrink-0'}`}>
+          <Link to={backPath} className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm text-slate-300 transition-colors hover:text-blue-400" onClick={(e) => {
             if (isDirtyRef.current || saveInFlightRef.current) {
               e.preventDefault();
               if (window.confirm('You have unsaved changes. Save before leaving?')) {
@@ -5508,8 +5882,8 @@ export default function LessonCanvas({
           </Link>
           {isLocked && (
             <>
-              <div className="w-px h-5 bg-white/[0.10] flex-shrink-0" />
-              <div className="flex items-center gap-1 min-w-0 overflow-hidden">
+              <div className="hidden h-5 w-px shrink-0 bg-white/[0.10] sm:block" />
+              <div className="hidden min-w-0 items-center gap-1 overflow-hidden sm:flex">
                 <span className="text-slate-400 text-sm truncate">{topicTitle}</span>
                 <span className="text-blue-400/70 text-sm flex-shrink-0">/</span>
                 <span className="text-slate-200 text-sm font-medium truncate">{subtopicTitle}</span>
@@ -6141,7 +6515,13 @@ export default function LessonCanvas({
             )}
             {/* Audio Sync — main mode only */}
             {!roughMode && (
-            <button data-tool="audiosync" onClick={() => { setShowGlobalTimeline(v => !v); setShowLaserTimeline(false); }} className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition-all flex-shrink-0 ${showGlobalTimeline ? 'bg-orange-500/15 text-orange-300 border border-orange-500/30 shadow-[0_0_10px_rgba(249,115,22,0.2)]' : 'bg-[#101214] text-blue-300 border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_8px_rgba(59,130,246,0.15)]'}`}>
+            <button data-tool="audiosync" aria-pressed={showGlobalTimeline} onClick={() => {
+              if (!showGlobalTimeline) setCanvasTool(null);
+              setAudioSyncCardId(null);
+              setStrokeRevealRequest(null);
+              setShowGlobalTimeline(v => !v);
+              setShowLaserTimeline(false);
+            }} className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium transition-all flex-shrink-0 ${showGlobalTimeline ? 'bg-orange-500/15 text-orange-300 border border-orange-500/30 shadow-[0_0_10px_rgba(249,115,22,0.2)]' : 'bg-[#101214] text-blue-300 border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_8px_rgba(59,130,246,0.15)]'}`}>
               <Music className="w-3 h-3" />
               Audio Sync
             </button>
@@ -6223,6 +6603,20 @@ export default function LessonCanvas({
                   onClick={() => setCanvasTool(brushMode === 'draw-highlight' ? null : 'draw-highlight')}
                   className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${brushMode === 'draw-highlight' ? 'bg-blue-600 text-white border-blue-400' : 'bg-[#101214] text-blue-300 border-blue-500/20'}`}
                 >{BRUSH_HIGHLIGHT_LABEL}</button>
+                {showDrawingHistory && (
+                  <div role="group" aria-label="Stroke history" className="flex shrink-0 items-center gap-1">
+                    <button type="button" aria-label="Undo stroke" title="Undo stroke"
+                      disabled={!findQueueDraftHistory(false, true)} onClick={() => applyQueueDraftHistory(false, true)}
+                      className="grid h-7 w-7 place-items-center rounded-lg border border-blue-500/20 bg-[#101214] text-blue-300 enabled:hover:bg-blue-500/15 disabled:opacity-40">
+                      <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button type="button" aria-label="Redo stroke" title="Redo stroke"
+                      disabled={!findQueueDraftHistory(true, true)} onClick={() => applyQueueDraftHistory(true, true)}
+                      className="grid h-7 w-7 place-items-center rounded-lg border border-blue-500/20 bg-[#101214] text-blue-300 enabled:hover:bg-blue-500/15 disabled:opacity-40">
+                      <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
                 {brushDrawing && (
                   <label className="flex items-center gap-2 rounded-lg border border-blue-500/30 bg-[#101214] px-2 py-1.5 text-xs text-blue-200">
                     <span>Size</span>
@@ -6239,7 +6633,7 @@ export default function LessonCanvas({
                     Queue strokes ({pendingRegions.length})
                   </button>
                 )}
-                {(highlightRegions.some(region => region.type === 'highlight' && region.brush)
+                {(highlightRegions.some(region => getRegionSoundEnabled(region) !== undefined)
                   || !pendingRegions.length && queuedRegionStepIds.size > 0) && (
                   <button type="button" data-tool="editbrush" aria-pressed={brushMode === 'edit'}
                     onClick={() => setCanvasTool(brushMode === 'edit' ? null : 'edit')}
@@ -6405,7 +6799,7 @@ export default function LessonCanvas({
             setVideoExportPayload({ lesson, siteId, options: { narration: true, tailSeconds: 1, background: { enabled: bgMusicEnabled, volume: bgMusicVolume, loop: bgMusicLoop } } });
           }}
           title={sceneLayout ? 'Render a 1920 × 1080 MP4 with audio' : 'Enable 16:9 Scene to export video'}
-          className="ml-2 px-3 py-2 rounded-lg text-xs font-medium text-cyan-200 border border-cyan-500/40 disabled:opacity-40 flex-shrink-0"
+          className="ml-2 shrink-0 rounded-lg border border-cyan-500/40 px-2 py-2 text-xs font-medium text-cyan-200 disabled:opacity-40 sm:px-3"
         >Export video</button>}
         <button
           data-tool="scene"
@@ -6443,8 +6837,14 @@ export default function LessonCanvas({
             <FileText className="h-3.5 w-3.5" />Pages
           </button>
         )}
-        {/* Lock/Unlock — fixed, always visible, not inside scrollable area */}
-        {!hideLockButton && !isPresenting && !showPublicCanvas && (
+        {/* Present and Lock/Unlock sit outside the scrollable toolbar. */}
+        {isLocked && !showPublicCanvas && (
+          <button type="button" onClick={togglePresentation} aria-label="Present" title="Present"
+            className="ml-2 flex shrink-0 items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2 py-2 text-xs font-medium text-blue-300 hover:bg-blue-500/20 sm:px-3">
+            <Maximize className="h-3.5 w-3.5" aria-hidden="true" /><span className="hidden sm:inline">Present</span>
+          </button>
+        )}
+        {!hideLockButton && !showPublicCanvas && (
           <button onClick={toggleLock} className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-all flex-shrink-0 outline-none focus:outline-none ml-2 ${isLocked ? 'bg-[#101214] text-blue-300 border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_8px_rgba(59,130,246,0.15)]' : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:border-emerald-400/50 hover:shadow-[0_0_8px_rgba(16,185,129,0.2)]'}`}>
             {isLocked ? <><Lock className="w-3.5 h-3.5" />Locked</> : <><Unlock className="w-3.5 h-3.5" />Unlocked</>}
           </button>
@@ -6718,7 +7118,7 @@ export default function LessonCanvas({
           <div className={`${sceneLayout ? '' : 'flex-1'} relative`} style={{ overflow: 'hidden', minHeight: 0,
             ...(sceneLayout ? { width: SCENE.width * stageScale, height: SCENE.height * stageScale, flexShrink: 0 } : {}),
           }}>
-            <div id="canvas-export-area" className="absolute inset-0" onClick={() => { setEditingHighlightId(null); setEditingArrowId(null); setHighlightedStepId(null); }}>
+            <div id="canvas-export-area" className="absolute inset-0" inert={audioSyncDocked || undefined} onClick={() => { setEditingHighlightId(null); setEditingArrowId(null); setHighlightedStepId(null); setStrokeRevealRequest(null); }}>
           {/* tldraw canvas — always visible */}
           <div className={`w-full h-full ${isLocked ? 'canvas-locked' : ''} ${!isLocked && !showAnimBar ? 'hide-style-panel' : ''} ${showGlobalTimeline ? 'hide-tldraw-toolbar' : ''} ${hideCanvasEditingToolbar ? 'hide-canvas-editing-toolbar' : ''} ${drawingSwipeMask ? 'hide-canvas-zoom' : ''} ${canvasReady ? 'opacity-100' : 'opacity-0'} transition-opacity duration-150`} style={(highlightDrawing || maskDrawing || freehandMaskDrawing || brushDrawing) ? { pointerEvents: 'none', willChange: 'auto' } : undefined}>
             <CanvasEditor
@@ -6871,8 +7271,23 @@ export default function LessonCanvas({
           {/* Laser preview canvas — for stroke playback preview and auto-play */}
           <canvas className="laser-preview-canvas absolute inset-0 z-[99997] pointer-events-none" />
 
+          {tldrawCamera && audioSyncBounds.map(bounds => (
+            <div key={bounds.id} data-audio-sync-highlight={bounds.id} aria-hidden="true"
+              className="pointer-events-none absolute z-[99998] rounded-sm border-2 border-cyan-300 bg-cyan-300/10 shadow-[0_0_8px_#22d3ee]"
+              style={{
+                left: (bounds.x + tldrawCamera.x) * tldrawCamera.z,
+                top: (bounds.y + tldrawCamera.y) * tldrawCamera.z,
+                width: Math.max(2, bounds.w * tldrawCamera.z),
+                height: Math.max(2, bounds.h * tldrawCamera.z),
+              }} />
+          ))}
+          {audioSyncDiagramIds.length > 0 && <style>{audioSyncDiagramIds.map(id => {
+            const selector = `#canvas-export-area [data-id="${CSS.escape(id)}"]`;
+            return `${selector}.react-flow__node { outline: 2px solid #67e8f9; } ${selector}.react-flow__edge { filter: drop-shadow(0 0 3px #22d3ee); }`;
+          }).join('\n')}</style>}
+
           {/* ─── Highlight regions overlay (Highlight mode) ─────────────────── */}
-          {canvasMode === 'reveal' && editor && tldrawCamera && (() => {
+          {(canvasMode === 'reveal' || audioSyncVisible) && editor && tldrawCamera && (() => {
             const cam = tldrawCamera;
             const pid = editor.getCurrentPageId() as string;
             const pageRegions = regionsByPage.get(pid) ?? [];
@@ -6916,7 +7331,9 @@ export default function LessonCanvas({
                   const editingStrokes = !isLocked && brushMode === 'edit';
                   const canRecolor = editingStrokes && region.type === 'highlight' && !!region.brush;
                   const canDelete = editingStrokes && usesRegionQueue(region) && !pendingRegions.length;
-                  const canEditStroke = canRecolor || canDelete;
+                  const soundEnabled = getRegionSoundEnabled(region);
+                  const canEditSound = editingStrokes && soundEnabled !== undefined;
+                  const canEditStroke = canEditSound || canDelete;
                   const imageScreenBounds = {
                     left: (imgBounds.x + cam.x) * cam.z,
                     top: (imgBounds.y + cam.y) * cam.z,
@@ -6963,20 +7380,26 @@ export default function LessonCanvas({
                     setEditingHighlightId(null);
                   };
                   const activateQueueOverlay = () => {
-                    if (canRecolor) setEditingHighlightId(previous => previous === region.id ? null : region.id);
+                    if (canEditSound) setEditingHighlightId(previous => previous === region.id ? null : region.id);
                     else if (canDelete) deleteStroke();
                     else queueRegion(region);
                   };
-                  const showBrushMenu = canRecolor && editingHighlightId === region.id;
+                  const showStrokeMenu = canEditSound && editingHighlightId === region.id;
                   let palettePosition = { left: screenX, top: screenY - 36 };
-                  if (showBrushMenu && region.brush) {
-                    const { bounds } = getBrushGeometry(region.brush);
+                  if (showStrokeMenu) {
+                    const path = region.path ?? [];
+                    const bounds = region.brush ? getBrushGeometry(region.brush).bounds : {
+                      left: path.reduce((left, point) => Math.min(left, point.x), 1),
+                      top: path.reduce((top, point) => Math.min(top, point.y), 1),
+                      bottom: path.reduce((bottom, point) => Math.max(bottom, point.y), 0),
+                    };
                     const left = imageScreenBounds.left + bounds.left * imageScreenBounds.width;
                     const top = imageScreenBounds.top + bounds.top * imageScreenBounds.height;
                     const below = imageScreenBounds.top + bounds.bottom * imageScreenBounds.height + 8;
+                    const menuHeight = canRecolor ? 94 : canDelete ? 72 : 42;
                     palettePosition = {
                       left: Math.max(4, Math.min(left, viewport.width - 216)),
-                      top: Math.max(4, Math.min(top >= 66 ? top - 66 : below, viewport.height - 62)),
+                      top: Math.max(4, Math.min(top >= menuHeight ? top - menuHeight : below, viewport.height - menuHeight)),
                     };
                   }
 
@@ -7064,8 +7487,8 @@ export default function LessonCanvas({
                             role={canEditStroke || canQueue && !badgePosition ? 'button' : undefined}
                             tabIndex={canEditStroke || canQueue && !badgePosition ? 0 : undefined}
                             aria-hidden={badgePosition ? true : undefined}
-                            aria-label={canRecolor ? 'Edit Brush Highlight stroke' : canDelete ? `Delete ${queuedRegionStep(region).label} stroke` : badgePosition ? undefined : queueLabel}
-                            aria-expanded={canRecolor ? showBrushMenu : undefined}
+                            aria-label={canEditSound ? `Edit ${queuedRegionStep(region).label} stroke` : canDelete ? `Delete ${queuedRegionStep(region).label} stroke` : badgePosition ? undefined : queueLabel}
+                            aria-expanded={canEditSound ? showStrokeMenu : undefined}
                             className={canQueue || canEditStroke ? 'stroke-action-target pointer-events-auto cursor-pointer' : undefined}
                             onClick={canQueue || canEditStroke ? event => {
                               event.stopPropagation();
@@ -7114,13 +7537,13 @@ export default function LessonCanvas({
                           borderRadius: 6, zIndex: PAINT_MASK_LAYER + 1, background: 'white',
                         }} />
                       )}
-                      {editingHighlightId === region.id && !isLocked && (highlightDrawing || showBrushMenu) && (
-                        <div role={showBrushMenu ? 'group' : undefined} aria-label={showBrushMenu ? 'Brush Highlight options' : undefined}
-                          className={`absolute z-[99999] flex items-center gap-1 rounded-lg border border-[#2a2a4e] bg-[#101214] px-2 py-1.5 shadow-xl ${showBrushMenu ? 'w-[212px] flex-wrap' : ''}`}
+                      {editingHighlightId === region.id && !isLocked && (highlightDrawing || showStrokeMenu) && (
+                        <div role={showStrokeMenu ? 'group' : undefined} aria-label={showStrokeMenu ? `${queuedRegionStep(region).label} options` : undefined}
+                          className={`absolute z-[99999] flex items-center gap-1 rounded-lg border border-[#2a2a4e] bg-[#101214] px-2 py-1.5 shadow-xl ${showStrokeMenu ? 'w-[212px] flex-wrap' : ''}`}
                           style={palettePosition}
                           onClick={event => event.stopPropagation()}
                           onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setEditingHighlightId(null); } }}>
-                          {HIGHLIGHT_COLORS.map(c => (
+                          {(!showStrokeMenu || canRecolor) && HIGHLIGHT_COLORS.map(c => (
                             <button
                               key={c.hex}
                               type="button"
@@ -7129,7 +7552,7 @@ export default function LessonCanvas({
                                 const newColor = hexToRgba(c.hex, 0.55);
                                 highlightRegionsRef.current = highlightRegionsRef.current.map(r => r.id === region.id ? { ...r, color: newColor } : r);
                                 setHighlightRegions(highlightRegionsRef.current);
-                                if (!showBrushMenu) setEditingHighlightId(null);
+                                if (!showStrokeMenu) setEditingHighlightId(null);
                                 markDirty();
                               }}
                               className="rounded-full transition-all hover:scale-125 flex-shrink-0"
@@ -7139,11 +7562,28 @@ export default function LessonCanvas({
                               aria-pressed={region.color === hexToRgba(c.hex, 0.55)}
                             />
                           ))}
-                          {showBrushMenu ? (
+                          {showStrokeMenu && (
+                            <label className="flex w-full cursor-pointer items-center justify-between gap-2 px-2 py-1 text-xs text-slate-200">
+                              Sound effect
+                              <span className="relative inline-flex h-4 w-7 shrink-0">
+                                <input type="checkbox" role="switch" checked={soundEnabled} className="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
+                                  onChange={event => {
+                                    const soundEnabled = event.currentTarget.checked;
+                                    highlightRegionsRef.current = highlightRegionsRef.current.map(candidate =>
+                                      candidate.id === region.id ? { ...candidate, soundEnabled } : candidate);
+                                    setHighlightRegions(highlightRegionsRef.current);
+                                    markDirty();
+                                  }} />
+                                <span aria-hidden="true" className="absolute inset-0 rounded-full bg-slate-600 peer-checked:bg-cyan-600 peer-focus-visible:ring-2 peer-focus-visible:ring-cyan-300" />
+                                <span aria-hidden="true" className="absolute left-0.5 top-0.5 h-3 w-3 rounded-full bg-white transition-transform peer-checked:translate-x-3" />
+                              </span>
+                            </label>
+                          )}
+                          {showStrokeMenu ? ((canRecolor || canDelete) && (
                             <button type="button" onClick={deleteStroke} className="mt-1 w-full rounded bg-red-500/15 px-2 py-1 text-left text-xs text-red-300 hover:bg-red-500/25">
                               Delete stroke
                             </button>
-                          ) : <button
+                          )) : <button
                             onClick={(e) => { e.stopPropagation(); setHighlightRegions(prev => prev.filter(r => r.id !== region.id)); setAnimationSteps(prev => prev.filter(s => s.id !== region.stepId)); setEditingHighlightId(null); markDirty(); }}
                             className="ml-1 w-4 h-4 flex items-center justify-center rounded-full bg-red-500/20 text-red-400 hover:bg-red-500/40 transition-all text-[10px]"
                             title="Delete highlight"
@@ -7242,6 +7682,7 @@ export default function LessonCanvas({
                       }
                     }}
                     onStroke={(imageShapeId, stroke) => addBrushStroke(pid, imageShapeId, stroke)}
+                    onStrokeCanceled={() => setBrushError('Stroke interrupted. Try drawing it again.')}
                   />
                 )}
                 {/* Freehand outline drawing overlay */}
@@ -7315,7 +7756,7 @@ export default function LessonCanvas({
                         }),
                       };
                       if (requiresQueue) {
-                        addQueueDraft(newRegion);
+                        addStroke(newRegion);
                         return;
                       }
                       const camNow = getSceneCamera(editor);
@@ -7336,6 +7777,7 @@ export default function LessonCanvas({
                 {pointerArrows.filter(a => a.pageId === pid).map(arrow => {
                   const screenX = (arrow.x + cam.x) * cam.z;
                   const screenY = (arrow.y + cam.y) * cam.z;
+                  const arrowSize = sceneLayout ? 40 * cam.z : 40;
                   let showArrow = true;
                   let arrowBouncing = false;
                   if (isLocked) {
@@ -7352,10 +7794,11 @@ export default function LessonCanvas({
                   return (
                     <div key={arrow.id}>
                       <div
+                        data-pointer-arrow={arrow.id}
                         className={`absolute ${isLocked ? 'pointer-events-none' : 'cursor-pointer'} ${arrowBouncing ? 'pointer-arrow-bounce' : ''}`}
                         style={{
-                          left: screenX - 20, top: screenY - 20,
-                          width: 40, height: 40,
+                          left: screenX - arrowSize / 2, top: screenY - arrowSize / 2,
+                          width: arrowSize, height: arrowSize,
                           zIndex: 99991,
                           '--arrow-rotation': `${arrow.rotation}deg`,
                           transform: `rotate(${arrow.rotation}deg)`,
@@ -7363,7 +7806,7 @@ export default function LessonCanvas({
                         } as React.CSSProperties}
                         onClick={!isLocked ? (e) => { e.stopPropagation(); setEditingArrowId(editingArrowId === arrow.id ? null : arrow.id); } : undefined}
                       >
-                        <svg width="40" height="40" viewBox="0 0 40 40" fill="none">
+                        <svg width={arrowSize} height={arrowSize} viewBox="0 0 40 40" fill="none">
                           <path d="M20 2 L28 18 L23 18 L23 38 L17 38 L17 18 L12 18 Z" fill="#FF3B30" stroke="#fff" strokeWidth="1.5"/>
                         </svg>
                       </div>
@@ -7646,7 +8089,11 @@ export default function LessonCanvas({
           })()}
         </div>
 
-        {!isLocked && (
+        {editor && tldrawCamera && selectableTimelineStrokes.length > 0 && (
+          <TimelineStrokeTargets editor={editor} camera={tldrawCamera} regions={selectableTimelineStrokes} onSelect={revealStrokeInTimeline} />
+        )}
+
+        {!isLocked && !audioSyncDocked && (
           <DraggableWidget defaultPosition={{ x: 0, y: 0 }} zIndex={TIMELINE_LAYER} anchorBottom className={timelineTemporarilyHidden || !timelinePanelOpen ? 'hidden' : undefined}>
             <div className="overflow-hidden shadow-2xl border border-[#191C20]" style={{ width: sceneLayout ? SCENE.width * stageScale : showSidebar ? '85vw' : '100vw' }}>
               {showLaserTimeline ? (
@@ -7684,40 +8131,22 @@ export default function LessonCanvas({
                   duration={globalAudioDuration}
                   onSeek={handleGlobalAudioSeek}
                 />
-              ) : showGlobalTimeline ? (
-                <GlobalAudioTimeline
-                  steps={animationSteps}
-                  audioDurations={globalAudioDurations}
-                  onDurationsChange={(d) => { setGlobalAudioDurations(d); markDirty(); }}
-                  audioFileUrl={globalAudioUrl}
-                  onAudioFileChange={handleGlobalAudioFileChange}
-                  isPlaying={globalAudioPlaying}
-                  onPlayPause={handleGlobalAudioPlayPause}
-                  currentTime={globalAudioCurrentTime}
-                  duration={globalAudioDuration}
-                  onSeek={handleGlobalAudioSeek}
-                  editor={editor}
-                  diagramData={diagramData}
-                  selectedShapeIds={selectedShapeIds || []}
-                  pageTopicVisible={pageTopicVisible}
-                  pageSubtitleVisible={pageSubtitleVisible}
-                  pageTopics={pageTopics}
-                  pageSubtitles={pageSubtitles}
-                  pageTopicModes={pageTopicModes}
-                  pageSubtitleModes={pageSubtitleModes}
-                />
-              ) : mainTimelineOpen ? (
+              ) : showGlobalTimeline ? audioSyncTimeline : mainTimelineOpen ? (
                 <TimelineBar
                   queuedRegionStepIds={queuedRegionStepIds}
+                  strokeStepIds={strokeStepIds}
+                  onDeleteStroke={deleteTimelineStroke}
                   steps={animationSteps}
                   onStepsChange={handleStepsChange}
+                  onMoveCard={handleMoveTimelineCard}
                   onDeleteRfElements={handleDeleteRfElements}
                   editor={editor}
                   isLocked={isLocked}
                   diagramData={diagramData}
                   selectedShapeIds={selectedShapeIds}
                   highlightedStepId={highlightedStepId}
-                  onStepHighlight={setHighlightedStepId}
+                  strokeRevealRequest={strokeRevealRequest?.timeline === 'main' ? strokeRevealRequest : null}
+                  onStepHighlight={id => { setStrokeRevealRequest(null); setHighlightedStepId(id); }}
                   onRegionsRepoint={handleRegionsRepoint}
                   onFullyCollapsedChange={collapsed => setMainTimeline(collapsed ? 'collapsed' : 'open')}
                   roughMode={roughMode}
@@ -7800,6 +8229,12 @@ export default function LessonCanvas({
         )}
       </div>
       </div>
+
+      {audioSyncDocked && (
+        <section aria-label="Audio Sync timeline" className="min-w-0 shrink-0 overflow-hidden border-t border-[#191C20]">
+          {audioSyncTimeline}
+        </section>
+      )}
 
       </>
       )}

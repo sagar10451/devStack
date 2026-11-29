@@ -3,7 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { readCanvasSnapshot, saveCanvasSnapshot } from '../server/canvasSnapshots.ts';
+import { randomUUID } from 'node:crypto';
+import { canvasRecoveryPath, listCanvasRecoveries, readCanvasSnapshot, restoreCanvasRecovery, saveCanvasSnapshot } from '../server/canvasSnapshots.ts';
 
 function lesson(records, highlightRegions = []) {
   return {
@@ -38,6 +39,29 @@ test('a stale editor cannot replace a lesson or its previous save', async () => 
     await saveCanvasSnapshot(path, edited, richRevision);
     assert.deepEqual(JSON.parse((await readCanvasSnapshot(path)).contents), edited);
     assert.deepEqual(JSON.parse((await readCanvasSnapshot(path + '.previous')).contents), rich);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('recovery requires the reviewed revisions and preserves other drafts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'devstack-recovery-test-'));
+  try {
+    const path = join(dir, 'lesson.json');
+    const saved = lesson({});
+    const draft = { ...saved, meta: { title: 'Draft' } };
+    const id = randomUUID(), otherId = randomUUID();
+    const savedRevision = await saveCanvasSnapshot(path, saved, null);
+    const draftRevision = await saveCanvasSnapshot(canvasRecoveryPath(path, id), draft, null);
+    await saveCanvasSnapshot(canvasRecoveryPath(path, otherId), saved, null);
+    assert.equal(await restoreCanvasRecovery(path, id, 'stale', draftRevision), null);
+    assert.equal(await restoreCanvasRecovery(path, id, savedRevision, 'stale'), null);
+    assert.deepEqual(JSON.parse((await readCanvasSnapshot(path)).contents), saved);
+    assert.ok(await restoreCanvasRecovery(path, id, savedRevision, draftRevision));
+    assert.deepEqual(JSON.parse((await readCanvasSnapshot(path)).contents), draft);
+    assert.deepEqual(JSON.parse((await readCanvasSnapshot(path + '.previous')).contents), saved);
+    assert.deepEqual((await listCanvasRecoveries(path)).map(item => item.id), [otherId]);
+    assert.deepEqual(JSON.parse((await readCanvasSnapshot(canvasRecoveryPath(path, id) + '.restored')).contents), draft);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

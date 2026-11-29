@@ -4,7 +4,7 @@
  * Exposes selected node/edge IDs so LessonCanvas can add them to animation steps.
  */
 
-import { useState, useCallback, useRef, useEffect } from 'react';
+import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import {
   ReactFlow,
   ReactFlowProvider,
@@ -224,11 +224,14 @@ function FlowCanvas({
 
   // ─── Propagate changes to parent ────────────────────────────────────────
   const propagateTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastPropagatedRef = useRef<string>('');
+  // The parent already has the initial diagram. Only report subsequent changes.
+  const fingerprint = useMemo(
+    () => `${nodes.length}:${edges.length}:${edgeType}:${pathType}:${arrowType}:${color}:${JSON.stringify(nodes.map(n => n.id + n.position.x + n.position.y))}:${JSON.stringify(edges.map(e => e.id))}`,
+    [nodes, edges, edgeType, pathType, arrowType, color],
+  );
+  const lastPropagatedRef = useRef(fingerprint);
 
   useEffect(() => {
-    // Build a fingerprint of current state to avoid propagating unchanged data
-    const fingerprint = `${nodes.length}:${edges.length}:${edgeType}:${pathType}:${arrowType}:${color}:${JSON.stringify(nodes.map(n => n.id + n.position.x + n.position.y))}:${JSON.stringify(edges.map(e => e.id))}`;
     if (fingerprint === lastPropagatedRef.current) return; // no change, skip
 
     if (propagateTimeoutRef.current) clearTimeout(propagateTimeoutRef.current);
@@ -248,7 +251,7 @@ function FlowCanvas({
     return () => {
       if (propagateTimeoutRef.current) clearTimeout(propagateTimeoutRef.current);
     };
-  }, [nodes, edges, edgeType, pathType, arrowType, color, onDiagramChange]);
+  }, [nodes, edges, edgeType, pathType, arrowType, color, onDiagramChange, fingerprint]);
 
   // ─── Wrapped change handlers with undo snapshots ────────────────────────
   const handleNodesChange = useCallback((changes: Parameters<typeof onNodesChange>[0]) => {

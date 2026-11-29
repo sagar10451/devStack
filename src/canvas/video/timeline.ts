@@ -1,12 +1,12 @@
 import type { AnimationStep, LessonCanvasData } from '../types.ts';
 import { computeTimedEntries } from '../audioTimingUtils.ts';
 import { SWIPE_GLOW_SECONDS } from '../swipeReveal.ts';
-import { introDuration } from '../intro/playback.ts';
+import { INTRO_NARRATION_DELAY_SECONDS, introDuration, withoutIntroBrandingSteps } from '../intro/playback.ts';
 import { BRUSH_HIGHLIGHT_LABEL, BRUSH_HIGHLIGHT_SECONDS } from '../brushMask.ts';
 import { getPendingQueueMessage, getPendingQueueRegions } from '../regionQueue.ts';
 import { GLOW_SECONDS, GLOW_STEP_LABEL, getGlowLoopPath, normalizeGlowStep } from '../glowRegion.ts';
 import { isOverlayStep } from '../stepVisibility.ts';
-type SceneCamera = { x: number; y: number; z: number };
+import { isSameSceneGuide, resolveSceneGuides, type SceneCamera } from '../sceneGeometry.ts';
 
 export const VIDEO = { width: 1920, height: 1080, fps: 30 } as const;
 export interface SnapshotRecord {
@@ -36,9 +36,10 @@ export function includedVideoRecords(lesson: LessonCanvasData) {
   const assetIds = new Set(shapes.map(shape => shape.props?.assetId));
   return { shapes, assets: records.filter(record => record.typeName === 'asset' && assetIds.has(record.id)) };
 }
-export interface TimedStep { step: AnimationStep; start: number; index: number }
+export interface TimedStep { step: AnimationStep; start: number; index: number; cameraPosition?: SceneCamera }
 export interface VideoTimeline {
   lesson: LessonCanvasData; pages: string[]; steps: AnimationStep[]; events: TimedStep[];
+  introLogoEffectId?: string; narrationStart: number;
   duration: number; frameCount: number;
 }
 export interface VideoOptions {
@@ -59,8 +60,13 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
     .sort((a, b) => (a.index || '') < (b.index || '') ? -1 : (a.index || '') > (b.index || '') ? 1 : 0).map(r => r.id);
   const pages = allPages.filter(id => !excluded.has(id));
   if (!pages.length) throw new Error('There are no included pages to export.');
-  const steps = pages.flatMap(pageId => lesson.animationSteps.filter(s => (s.pageId || allPages[0]) === pageId)
+  const lessonSteps = withoutIntroBrandingSteps(lesson.animationSteps);
+  const steps = pages.flatMap(pageId => lessonSteps.filter(s => (s.pageId || allPages[0]) === pageId)
     .map(s => normalizeGlowStep(s.pageId ? s : { ...s, pageId: allPages[0] })));
+  const logo = records.find(record => record.typeName === 'shape' && record.type === 'intro-scene' &&
+    record.parentId === pages[0] && record.props?.role === 'logo');
+  const introLogoEffectId = typeof logo?.props?.effectStepId === 'string' ? logo.props.effectStepId : undefined;
+  const narrationStart = introLogoEffectId ? INTRO_NARRATION_DELAY_SECONDS : 0;
   const timings = lesson.globalAudioDurations || {};
   for (const [key, value] of Object.entries(timings)) {
     if (!Number.isFinite(value) || value < 0) throw new Error(`Invalid timeline duration: ${key}`);
@@ -74,6 +80,13 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
   const starts = new Map(entries.map(entry => [entry.id, entry.start]));
   let groupStart = 0;
   const rough = lesson.canvasMode === 'rough' || lesson.roughMode;
+  let playbackPage = pages[0];
+  let playbackCamera = defaultCamera(lesson, playbackPage);
+  const guidesByPage = new Map(pages.map(page => {
+    const saved = lesson.guideBordersMap?.[page] ?? lesson.guideBordersMap?._default ?? lesson.guideBorders ?? [];
+    const count = lesson.guideCountMap?.[page] ?? lesson.guideCountMap?._default ?? lesson.guideCount ?? Math.max(1, saved.length);
+    return [page, resolveSceneGuides(count, saved)] as const;
+  }));
   const events = steps.map((step, index) => {
     if (!Number.isFinite(step.duration) || step.duration < 0) throw new Error(`Invalid animation duration: ${step.label}`);
     if (step.cameraPosition && (![step.cameraPosition.x, step.cameraPosition.y, step.cameraPosition.z].every(Number.isFinite) || step.cameraPosition.z <= 0)) throw new Error(`Invalid saved camera: ${step.label}`);
@@ -83,9 +96,18 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
       }
       groupStart = step.audioStartTime;
     }
-    return { step, index, start: rough ? groupStart : starts.get(step.id) ?? 0 };
+    const page = step.pageId ?? pages[0];
+    const pageChanged = page !== playbackPage;
+    if (pageChanged) {
+      playbackPage = page;
+      playbackCamera = defaultCamera(lesson, page);
+    }
+    const cameraPosition = !rough && index > 0 && !pageChanged && step.cameraPosition && isOverlayStep(step) &&
+      isSameSceneGuide(playbackCamera, step.cameraPosition, guidesByPage.get(page) ?? []) ? undefined : step.cameraPosition;
+    if (cameraPosition) playbackCamera = cameraPosition;
+    return { step, index, cameraPosition, start: narrationStart + (rough ? groupStart : starts.get(step.id) ?? 0) };
   });
-  let end = Math.max(0, audioDuration, ...entries.map(e => rough ? 0 : e.start + e.duration));
+  let end = narrationStart + Math.max(0, audioDuration, ...entries.map(e => rough ? 0 : e.start + e.duration));
   for (const event of events) {
     end = Math.max(end, event.start + event.step.duration / 1000);
     if (event.step.introEffect) end = Math.max(end, event.start + introDuration(event.step));
@@ -111,25 +133,25 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
       const id = (stroke as typeof stroke & { id?: string }).id;
       if (!id || !Number.isFinite(lesson.laserTimings?.[id]) || lesson.laserTimings![id] < 0) throw new Error('Every laser stroke needs a saved Laser Sync start time.');
       const last = stroke.path.at(-1)?.t || Math.max(0, stroke.path.length - 1) * 50;
-      end = Math.max(end, lesson.laserTimings![id] + last / 1000);
+      end = Math.max(end, narrationStart + lesson.laserTimings![id] + last / 1000);
     }
   }
   if (!Number.isFinite(tailSeconds) || tailSeconds < 0 || tailSeconds > 30) throw new Error('Final hold must be between 0 and 30 seconds.');
   const duration = Math.max(1 / VIDEO.fps, end + tailSeconds);
   const frameCount = Math.ceil(duration * VIDEO.fps - 1e-8);
-  return { lesson, pages, steps, events, duration: frameCount / VIDEO.fps, frameCount };
+  return { lesson, pages, steps, events, introLogoEffectId, narrationStart, duration: frameCount / VIDEO.fps, frameCount };
 }
 
-function defaultCamera(timeline: VideoTimeline, pageId: string): SceneCamera {
+function defaultCamera(lesson: LessonCanvasData, pageId: string): SceneCamera {
   // Playback starts at guide 1; an editing selection never chooses export order.
-  const origin = (timeline.lesson.guideBordersMap?.[pageId] || timeline.lesson.guideBordersMap?._default)?.[0] || { x: 0, y: 0 };
+  const origin = (lesson.guideBordersMap?.[pageId] ?? lesson.guideBordersMap?._default ?? lesson.guideBorders)?.[0] ?? { x: 0, y: 0 };
   return { x: -origin.x, y: -origin.y, z: 1 };
 }
 export function videoStateAt(timeline: VideoTimeline, time: number) {
   if (!Number.isFinite(time) || time < 0) throw new Error('Invalid video time.');
   let pageId = timeline.pages[0];
   let currentStep = -1;
-  let camera = defaultCamera(timeline, pageId);
+  let camera = defaultCamera(timeline.lesson, pageId);
   let transition: { from: SceneCamera; to: SceneCamera; start: number } | undefined;
   const sample = (at: number) => {
     if (!transition) return camera;
@@ -143,8 +165,8 @@ export function videoStateAt(timeline: VideoTimeline, time: number) {
     const nextPage = event.step.pageId || timeline.pages[0];
     const pageChanged = nextPage !== pageId;
     camera = sample(event.start);
-    if (pageChanged) { pageId = nextPage; camera = defaultCamera(timeline, pageId); transition = undefined; }
-    const target = event.step.cameraPosition;
+    if (pageChanged) { pageId = nextPage; camera = defaultCamera(timeline.lesson, pageId); transition = undefined; }
+    const target = event.cameraPosition;
     if (!target) continue;
     if (![target.x, target.y, target.z].every(Number.isFinite) || target.z <= 0) throw new Error('Invalid saved camera.');
     if (pageChanged || event.index === 0) { camera = { ...target }; transition = undefined; }

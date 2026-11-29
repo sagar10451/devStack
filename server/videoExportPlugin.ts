@@ -10,9 +10,8 @@ import puppeteer from 'puppeteer-core';
 import { compareRasterFrames } from './frameComparison.ts';
 import { compileVideoTimeline, includedVideoRecords, VIDEO, videoPreflight } from '../src/canvas/video/timeline.ts';
 import type { VideoPayload, VideoTimeline } from '../src/canvas/video/timeline.ts';
-import { BRUSH_BW_LABEL, BRUSH_HIGHLIGHT_LABEL } from '../src/canvas/brushMask.ts';
-import { PAINT_BW_NO_BLUR_LABEL } from '../src/canvas/regionQueue.ts';
-import { BRUSH_HIGHLIGHT_SOUND_VOLUME, getTimedRegionSound } from '../src/canvas/regionSounds.ts';
+import { BRUSH_BW_LABEL } from '../src/canvas/brushMask.ts';
+import { getTimedRegionSound } from '../src/canvas/regionSounds.ts';
 import { INTRO_SHEEN_VOLUME } from '../src/canvas/intro/playback.ts';
 
 type JobState = 'preparing' | 'rendering' | 'encoding' | 'validating' | 'complete' | 'failed' | 'cancelled';
@@ -81,14 +80,20 @@ async function prepareAudio(job: Job, work: string, projectRoot: string) {
   const { lesson, siteId, options } = job.payload;
   const signal = job.controller.signal;
   const tracks: Track[] = [];
+  let narrationFile: string | undefined;
   if (options.narration && lesson.globalAudioFile) {
     const source = projectFile(join(projectRoot, 'data', 'audio'), siteId, lesson.meta.topicSlug, lesson.globalAudioFile);
-    const file = join(work, 'narration.audio');
-    await copyFile(source, file).catch(() => { throw new Error('Narration file is missing. Reattach the lesson audio.'); });
-    job.audioDuration = await audioLength(file, signal);
-    tracks.push({ file, start: 0, volume: 1 });
+    narrationFile = join(work, 'narration.audio');
+    await copyFile(source, narrationFile).catch(() => { throw new Error('Narration file is missing. Reattach the lesson audio.'); });
+    job.audioDuration = await audioLength(narrationFile, signal);
   }
   const timeline = compileVideoTimeline(lesson, job.audioDuration, options.tailSeconds);
+  if (narrationFile) tracks.push({ file: narrationFile, start: timeline.narrationStart, volume: 1 });
+  if (timeline.introLogoEffectId) {
+    const file = join(work, 'intro-sheen.wav');
+    await copyFile(projectFile(join(projectRoot, 'public', 'sounds'), 'intro-sheen.wav'), file).catch(() => { throw new Error('Missing sound effect: intro-sheen.wav'); });
+    tracks.push({ file, start: 0, volume: INTRO_SHEEN_VOLUME });
+  }
   for (const event of timeline.events) {
     const audio = event.step.audio;
     if (!audio) continue;
@@ -124,13 +129,12 @@ async function prepareAudio(job: Job, work: string, projectRoot: string) {
   }
   for (const event of timeline.events) {
     let sound: string | undefined, volume = .7;
-    if (event.step.label === 'Highlight' || event.step.label === BRUSH_HIGHLIGHT_LABEL || event.step.introEffect === 'chapter') {
+    if (event.step.label === 'Highlight' || event.step.introEffect === 'chapter') {
       sound = 'highlight_line.mp3';
-      volume = event.step.label === BRUSH_HIGHLIGHT_LABEL ? BRUSH_HIGHLIGHT_SOUND_VOLUME : .2;
+      volume = .2;
     }
-    if (event.step.introEffect === 'electricity') { sound = 'intro-sheen.wav'; volume = INTRO_SHEEN_VOLUME; }
     const cues = regionSoundsByStep.get(event.step.id) ?? new Map<string, number>();
-    if (['Mask', 'Paint B&W', PAINT_BW_NO_BLUR_LABEL, BRUSH_BW_LABEL].includes(event.step.label)) {
+    if (['Mask', 'Paint B&W', BRUSH_BW_LABEL].includes(event.step.label)) {
       if (!cues.has('highlight_line.mp3') && !cues.has('swipe2.mp3')) sound = 'border_animation.mp3';
     }
     if (event.step.action === 'topicRollCall' || event.step.action === 'topicGlowOne') sound = 'short_reveal.mp3';
@@ -273,7 +277,8 @@ export async function renderVideoJob(job: Job, baseURL: string, projectRoot: str
       const args = ['-v', 'error', '-y', '-i', silent];
       tracks.forEach(track => { if (track.loop) args.push('-stream_loop', '-1'); args.push('-i', track.file); });
       const filters = tracks.map((track, index) => `[${index + 1}:a]aresample=48000,asetpts=PTS-STARTPTS${track.length ? `,atrim=duration=${track.length}` : ''},volume=${track.volume},adelay=${Math.round(track.start * 48000)}S:all=1[a${index}]`);
-      filters.push(`${tracks.map((_, index) => `[a${index}]`).join('')}amix=inputs=${tracks.length}:normalize=0:duration=longest,apad,atrim=duration=${timeline.duration}[mixed]`);
+      const outputSamples = Math.round(timeline.duration * 48000);
+      filters.push(`${tracks.map((_, index) => `[a${index}]`).join('')}amix=inputs=${tracks.length}:normalize=0:duration=longest,apad=whole_len=${outputSamples},atrim=end_sample=${outputSamples}[mixed]`);
       args.push('-filter_complex', filters.join(';'), '-map', '0:v:0', '-map', '[mixed]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-t', String(timeline.duration), '-movflags', '+faststart', output);
       await command(ffmpeg, args, signal);
     } else await copyFile(silent, output);

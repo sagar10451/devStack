@@ -3,7 +3,7 @@ import type { VideoTimeline } from './timeline.ts';
 import { SWIPE_SECONDS, SWIPE_GLOW_SECONDS } from '../swipeReveal.ts';
 import { GLOW_SECONDS } from '../glowRegion.ts';
 import { BRUSH_HIGHLIGHT_SECONDS } from '../brushMask.ts';
-import { introDuration } from '../intro/playback.ts';
+import { INTRO_ELECTRIC_SECONDS, introDuration } from '../intro/playback.ts';
 
 export interface FramePlan {
   boundaries: number[];
@@ -31,6 +31,7 @@ export function createFramePlan(timeline: VideoTimeline): FramePlan {
     windows.push({ start: Math.max(0, Math.floor(start * VIDEO.fps)), end: Math.ceil(end * VIDEO.fps) + 1 });
   };
   const events = new Map(timeline.events.map(event => [event.step.id, event]));
+  if (timeline.introLogoEffectId) moving(0, INTRO_ELECTRIC_SECONDS);
   const records = new Map(documentRecords(timeline.lesson).map(record => [record.id, record]));
   // SVG animations inside an <img> are not exposed by stage.getAnimations().
   // Leave these on the full frame path instead of assuming a still image.
@@ -53,7 +54,7 @@ export function createFramePlan(timeline: VideoTimeline): FramePlan {
     if (event.step.action === 'teleport') at(event.start + duration / 2);
     if (event.step.action?.startsWith('topic')) at(event.start + 2.2);
     if (event.step.shapeIds.some(id => records.get(id)?.type === 'glow-notes')) at(event.start + 1.2);
-    const target = event.step.cameraPosition;
+    const target = event.cameraPosition;
     if (target) {
       const current = videoStateAt(timeline, event.start).camera;
       if (current.x !== target.x || current.y !== target.y || current.z !== target.z) moving(event.start, event.start + .8);
@@ -92,7 +93,7 @@ export function createFramePlan(timeline: VideoTimeline): FramePlan {
       const start = id ? timeline.lesson.laserTimings?.[id] : undefined;
       if (start === undefined) continue;
       const duration = (stroke.path.at(-1)?.t || Math.max(0, stroke.path.length - 1) * 50) / 1000;
-      moving(start, start + duration);
+      moving(timeline.narrationStart + start, timeline.narrationStart + start + duration);
     }
   }
   windows.sort((a, b) => a.start - b.start);

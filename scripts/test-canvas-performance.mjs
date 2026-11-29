@@ -99,8 +99,34 @@ try {
   await page.waitForSelector('[data-timeline-index="101"]', { visible: true });
   assert.equal(await page.$('[data-timeline-index="51"]'), null);
 
+  const strokeId = 'mask-1-24';
+  const stepId = `step-${strokeId}`;
+  const clickStroke = async () => {
+    await page.waitForSelector(`[data-stroke-timeline-target="${strokeId}"]`);
+    const { x, y } = await page.$eval('[data-shape-id="shape:stress-1-0"] img', image => {
+      const rect = image.getBoundingClientRect();
+      return { x: rect.left + .46 * rect.width, y: rect.top + .40 * rect.height };
+    });
+    await page.mouse.click(x, y);
+  };
+  const waitForCardInView = selector => page.waitForFunction(selector => {
+    const card = document.querySelector(selector);
+    if (!card) return false;
+    const track = card.closest('.overflow-x-auto').getBoundingClientRect();
+    const bounds = card.getBoundingClientRect();
+    return bounds.left >= track.left - 1 && bounds.right <= track.right + 1;
+  }, {}, selector);
+  const mainSelected = `[data-timeline-step="${stepId}"][aria-current="true"]`;
+  assert.equal(await page.$(`[data-timeline-step="${stepId}"]`), null);
+  await clickStroke();
+  await waitForCardInView(mainSelected);
+
   await page.click('[data-tool="audiosync"]');
   await page.waitForFunction(() => document.querySelector('.hide-tldraw-toolbar'));
+  const audioSelected = `[data-audio-sync-card="${stepId}"] > button[aria-pressed="true"]`;
+  assert.equal(await page.$(`[data-audio-sync-card="${stepId}"]`), null);
+  await clickStroke();
+  await waitForCardInView(audioSelected);
   const audioTrack = await page.$eval('input[type="checkbox"][class*="accent-purple-500"]', input => {
     const track = input.closest('.overflow-x-auto');
     return { width: track.scrollWidth, cards: track.querySelectorAll('input[type="checkbox"]').length };
@@ -116,6 +142,8 @@ try {
     const track = merge?.closest('.overflow-x-auto');
     return [...(track?.querySelectorAll('span') ?? [])].some(span => span.textContent === '510');
   });
+  await clickStroke();
+  await waitForCardInView(audioSelected);
   await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Unlocked').click());
   await page.waitForSelector('[data-tool="playback"]', { visible: true });
   await page.click('[data-tool="playback"]');

@@ -1,7 +1,7 @@
 import type { AnimationStep } from './types.ts';
 
 export const AUTO_GAP = 0.5;
-export const DEFAULT_DURATION = 3;
+export const DEFAULT_DURATION = 2;
 
 export interface GoNextTimesParams {
   steps: AnimationStep[];

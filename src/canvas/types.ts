@@ -268,6 +268,8 @@ export interface HighlightRegion {
   revealType?: 'fade' | 'swipe';
   /** Render a swipe mask in pure grayscale. Omitted for frosted swipe masks. */
   noBlur?: boolean;
+  /** Override the sound default for an editable stroke. */
+  soundEnabled?: boolean;
   /** Shape style: 'rect' (default sharp rectangle) or 'cloud' (organic bumpy blob) */
   shape?: 'rect' | 'cloud';
 }

@@ -202,7 +202,7 @@ export default function VideoScene({ timeline, onReady, onError }: {
       for (const stroke of lesson.laserStrokes?.[current.pageId] || []) {
         if ((stroke.cameraGroupIdx ?? 0) !== groupIndex) continue;
         const id = (stroke as typeof stroke & { id?: string }).id;
-        const elapsed = now - (id ? lesson.laserTimings?.[id] ?? Infinity : Infinity);
+        const elapsed = now - timeline.narrationStart - (id ? lesson.laserTimings?.[id] ?? Infinity : Infinity);
         if (elapsed < 0) continue;
         const hasTiming = (stroke.path.at(-1)?.t || 0) > 0;
         const points = stroke.path.filter((p, i) => (hasTiming ? p.t : i * 50) <= elapsed * 1000);
@@ -233,7 +233,7 @@ export default function VideoScene({ timeline, onReady, onError }: {
   const visibilityByImage = new Map<string, boolean>();
   return <div ref={root} className={`video-stage scene-composition ${lesson.bwMode ? 'bw-theme' : ''}`} data-testid="video-stage">
     <div className="video-canvas canvas-locked">
-      <CanvasEditor snapshot={lesson.snapshot} onEditorReady={handleMount} onDocumentChange={noop} onLoadError={onError} introPlayback={introPlaybackAt(timeline.events, time)} hideUi />
+      <CanvasEditor snapshot={lesson.snapshot} onEditorReady={handleMount} onDocumentChange={noop} onLoadError={onError} introPlayback={introPlaybackAt(timeline.events, time, timeline.introLogoEffectId)} hideUi />
       {!!lesson.diagramData?.nodes.length && <div className="video-diagram rf-locked">
         <ReactFlowProvider><ReactFlow nodes={lesson.diagramData.nodes as Node[]} edges={lesson.diagramData.edges as Edge[]}
           nodeTypes={nodeTypes} edgeTypes={edgeTypes} viewport={{ x: outputCamera.x * outputCamera.z, y: outputCamera.y * outputCamera.z, zoom: outputCamera.z }}

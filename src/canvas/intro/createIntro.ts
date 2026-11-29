@@ -1,20 +1,20 @@
 import { createShapeId, getIndexBelow, PageRecordType, type Editor } from 'tldraw';
 import type { AnimationStep } from '../types';
-import { INTRO_ELECTRIC_SECONDS } from './playback';
+import { INTRO_CHAPTER_LABEL, withoutIntroBrandingSteps } from './playback';
 import { INTRO_CHAPTER_WIDTH, type IntroShape } from './IntroShape';
 import { SCENE } from '../sceneLayout';
 import type { SubTopicLabel } from '../types';
 
 export function introStepsForPage(editor: Editor, pageId: string): AnimationStep[] {
   const shapes = [...editor.getPageShapeIds(pageId as any)].map(id => editor.getShape(id)).filter(shape => shape?.type === 'intro-scene') as IntroShape[];
-  const logo = shapes.find(shape => shape.props.role === 'logo'), chapter = shapes.find(shape => shape.props.role === 'chapter');
-  return [
-    ...(logo ? [
-      { id: `intro-logo-${logo.id}`, shapeIds: [logo.id], animation: 'none' as const, action: 'enter' as const, duration: 0, label: 'Channel logo', pageId, cameraPosition: { x: 0, y: 0, z: 1 } },
-      { id: logo.props.effectStepId, shapeIds: [logo.id], animation: 'none' as const, action: 'none' as const, duration: INTRO_ELECTRIC_SECONDS * 1000, label: 'Channel · Gold sheen', pageId, introEffect: 'electricity' as const },
-    ] : []),
-    ...(chapter ? [{ id: chapter.props.effectStepId, shapeIds: [chapter.id], animation: 'none' as const, action: 'none' as const, duration: 800, label: 'Chapter · Highlight', pageId, introEffect: 'chapter' as const }] : []),
-  ];
+  const chapter = shapes.find(shape => shape.props.role === 'chapter');
+  return chapter ? [{ id: chapter.props.effectStepId, shapeIds: [chapter.id], animation: 'none', action: 'none', duration: 800,
+    label: INTRO_CHAPTER_LABEL, pageId, introEffect: 'chapter', cameraPosition: { x: 0, y: 0, z: 1 }, audioStartTime: 0 }] : [];
+}
+
+export function getIntroLogoEffectId(editor: Editor) {
+  const logo = editor.getCurrentPageShapes().find((shape): shape is IntroShape => shape.type === 'intro-scene' && shape.props.role === 'logo');
+  return logo?.props.effectStepId;
 }
 
 export function rebaseIntroLabels(labels: SubTopicLabel[], oldPages: string[], pages: string[], oldSteps: AnimationStep[], steps: AnimationStep[]) {
@@ -27,6 +27,7 @@ export function rebaseIntroLabels(labels: SubTopicLabel[], oldPages: string[], p
 }
 
 export function prepareIntroPage(editor: Editor, steps: AnimationStep[], title: string) {
+  steps = withoutIntroBrandingSteps(steps);
   const pages = editor.getPages();
   const existing = pages.find(page => page.meta.introPage === true);
   const first = pages[0];

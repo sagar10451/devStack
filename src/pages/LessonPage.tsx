@@ -1,6 +1,7 @@
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { usePortalSafe } from '../data/portalContext';
+import { isLocalhost } from '../data/siteConfig';
 import LessonCanvas from '../canvas/LessonCanvas';
 import PublicMarkdownViewer from '../canvas/PublicMarkdownViewer';
 import type { LessonCanvasData, PublicCanvasData } from '../canvas/types';
@@ -20,14 +21,29 @@ interface LessonPageProps {
   pdfUrl?: string;
 }
 
-const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
 type LocalCanvasLoad =
   | { key: string; status: 'loading' | 'error' }
-  | { key: string; status: 'ready'; data: LessonCanvasData | null; revision: string | null };
+  | { key: string; status: 'ready'; data: LessonCanvasData | null; revision: string | null; draftId?: string; savedRevision?: string | null };
+
+async function loadCanvasVersion(query: string, draftId?: string, signal?: AbortSignal) {
+  const url = draftId ? `/__canvas-recovery?${query}&id=${encodeURIComponent(draftId)}` : `/__load-canvas?${query}`;
+  const response = await fetch(url, { cache: 'no-store', signal });
+  if (!response.ok) throw new Error('Canvas load failed.');
+  const data: unknown = await response.json();
+  const revision = response.headers.get(CANVAS_REVISION_HEADER);
+  if ((data !== null && !isLessonCanvasData(data)) || (data === null) !== (revision === null) || (draftId && data === null)) {
+    throw new Error('Invalid canvas response.');
+  }
+  return { data: data as LessonCanvasData | null, revision };
+}
 
 export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtopicTitle, basePath: _basePath, pdfUrl }: LessonPageProps) {
   const { site } = usePortalSafe();
   const canvasKey = JSON.stringify([site.id, topicSlug, subtopicSlug]);
+  const canvasQuery = new URLSearchParams({ siteId: site.id, topicSlug, subtopicSlug }).toString();
+  const canvasKeyRef = useRef(canvasKey);
+  canvasKeyRef.current = canvasKey;
+  const [canvasGeneration, setCanvasGeneration] = useState(0);
   const [localCanvas, setLocalCanvas] = useState<LocalCanvasLoad | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [publicData, setPublicData] = useState<PublicCanvasData | null>(null);
@@ -46,16 +62,9 @@ export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtop
       const controller = new AbortController();
       setLocalCanvas(previous => previous?.key === canvasKey && previous.status === 'ready'
         ? previous : { key: canvasKey, status: 'loading' });
-      fetch(`/__load-canvas?siteId=${encodeURIComponent(site.id)}&topicSlug=${encodeURIComponent(topicSlug)}&subtopicSlug=${encodeURIComponent(subtopicSlug)}`,
-        { cache: 'no-store', signal: controller.signal })
-        .then(async response => {
-          if (!response.ok) throw new Error('Canvas load failed.');
-          const data: unknown = await response.json();
-          const revision = response.headers.get(CANVAS_REVISION_HEADER);
-          if ((data !== null && !isLessonCanvasData(data)) || (data === null) !== (revision === null)) {
-            throw new Error('Invalid canvas response.');
-          }
-          if (!controller.signal.aborted) setLocalCanvas({ key: canvasKey, status: 'ready', data, revision });
+      loadCanvasVersion(canvasQuery, undefined, controller.signal)
+        .then(snapshot => {
+          if (!controller.signal.aborted) setLocalCanvas({ key: canvasKey, status: 'ready', ...snapshot });
         })
         .catch(() => {
           if (!controller.signal.aborted) {
@@ -85,7 +94,19 @@ export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtop
           setLoaded(true);
         });
     }
-  }, [site.id, topicSlug, subtopicSlug, pdfUrl, canvasKey, loadAttempt]);
+  }, [site.id, topicSlug, subtopicSlug, pdfUrl, canvasKey, canvasQuery, loadAttempt]);
+
+  const openCanvasVersion = useCallback(async (draftId?: string, canOpen?: () => boolean) => {
+    const [snapshot, disk] = await Promise.all([
+      loadCanvasVersion(canvasQuery, draftId),
+      draftId ? fetch(`/__load-canvas?${canvasQuery}`, { cache: 'no-store', method: 'HEAD' }) : undefined,
+    ]);
+    if (disk && !disk.ok) throw new Error('Could not check the saved version.');
+    if (canvasKeyRef.current !== canvasKey || canOpen?.() === false) return false;
+    setLocalCanvas({ key: canvasKey, status: 'ready', ...snapshot, draftId, savedRevision: disk?.headers.get(CANVAS_REVISION_HEADER) });
+    setCanvasGeneration(generation => generation + 1);
+    return true;
+  }, [canvasKey, canvasQuery]);
 
   const handleToggleAudioNotes = useCallback(() => {
     setAudioNotesMode(prev => {
@@ -97,7 +118,7 @@ export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtop
 
   if (isLocalhost ? localCanvas?.key !== canvasKey || localCanvas.status === 'loading' : !loaded) {
     return (
-      <div className="w-full h-[calc(100vh-78px)] flex items-center justify-center">
+      <div className={`w-full ${isLocalhost ? 'h-dvh' : 'h-[calc(100vh-78px)]'} flex items-center justify-center`}>
         <div className="w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
       </div>
     );
@@ -162,7 +183,7 @@ export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtop
 
   if (localCanvas?.status !== 'ready') {
     return (
-      <div className="flex h-[calc(100vh-78px)] flex-col items-center justify-center gap-3 text-sm text-slate-200" role="alert">
+      <div className="flex h-dvh flex-col items-center justify-center gap-3 text-sm text-slate-200" role="alert">
         <p>Could not load this lesson.</p>
         <button type="button" className="rounded border border-slate-600 px-3 py-1.5" onClick={() => setLoadAttempt(attempt => attempt + 1)}>Retry</button>
       </div>
@@ -171,13 +192,16 @@ export default function LessonPage({ topicSlug, subtopicSlug, topicTitle, subtop
 
   return (
     <LessonCanvas
-      key={canvasKey}
+      key={`${canvasKey}:${canvasGeneration}`}
       topicSlug={topicSlug}
       subtopicSlug={subtopicSlug}
       topicTitle={topicTitle}
       subtopicTitle={subtopicTitle}
       initialData={localCanvas.data}
       initialRevision={localCanvas.revision}
+      initialRecoveryId={localCanvas.draftId}
+      initialSavedRevision={localCanvas.savedRevision}
+      onOpenCanvasVersion={openCanvasVersion}
       siteId={site.id}
       watermark={site.watermark}
       backPath={site.basePath || '/'}

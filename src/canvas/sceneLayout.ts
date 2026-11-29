@@ -1,11 +1,9 @@
 import type { Editor } from 'tldraw';
 
-// Keep saved guides in their original coordinates; scale the complete guide
-// to the output frame instead of resizing shapes or changing saved cameras.
-export const SCENE = { width: 1600, height: 900, outputWidth: 1920, outputHeight: 1080 };
+import { SCENE, type SceneCamera } from './sceneGeometry.ts';
 
-export type SceneCamera = { x: number; y: number; z: number };
-export type SceneOrigin = { x: number; y: number };
+export { SCENE, nextSceneOrigin, resolveSceneGuides, isSameSceneGuide } from './sceneGeometry.ts';
+export type { SceneCamera, SceneOrigin } from './sceneGeometry.ts';
 
 export function getSceneOutputCamera(camera: SceneCamera): SceneCamera {
   return { ...camera, z: camera.z * SCENE.outputWidth / SCENE.width };
@@ -13,19 +11,6 @@ export function getSceneOutputCamera(camera: SceneCamera): SceneCamera {
 
 export function clampGuideIndex(index: number, count: number) {
   return Math.max(0, Math.min(Number.isFinite(index) ? Math.floor(index) : 0, count - 1));
-}
-
-export function nextSceneOrigin(origins: readonly SceneOrigin[]): SceneOrigin {
-  if (origins.length === 0) return { x: 0, y: 0 };
-  // Put new scenes beyond every existing scene's right edge, even if those
-  // scenes have been dragged or overlap. Never move a saved scene.
-  return { x: Math.max(...origins.map(origin => origin.x + SCENE.width)) + 80, y: origins[0].y };
-}
-
-export function resolveSceneGuides(count: number, saved: readonly SceneOrigin[] = []) {
-  const origins = saved.slice(0, count);
-  while (origins.length < count) origins.push(nextSceneOrigin(origins));
-  return origins;
 }
 
 export function fitImageToScene(width: number, height: number, origin = { x: 0, y: 0 }) {
