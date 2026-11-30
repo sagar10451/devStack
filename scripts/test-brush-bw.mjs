@@ -635,6 +635,24 @@ try {
   assert.ok(imageSteps.every(step => step.cameraPosition.x < 0 && step.cameraPosition.z === 1));
   console.log('Automatic image fit passed: occupied guide preserved, one fresh guide per image, and separate timeline cameras.');
 
+  const fittedGuide = await page.evaluate(() => {
+    const editor = window.__introEditor;
+    const camera = editor.getCamera();
+    const guide = document.querySelector('[data-tool="sceneguide"]').value;
+    editor.setCamera({ x: camera.x + 220, y: camera.y - 130, z: camera.z * 1.5 }, { force: true });
+    return { pageId: editor.getCurrentPageId(), camera, guide };
+  });
+  await page.click('[aria-label="Reset zoom"]');
+  await page.waitForFunction(expected => {
+    const editor = window.__introEditor;
+    const { x, y, z } = editor.getCamera();
+    return editor.getCurrentPageId() === expected.pageId
+      && document.querySelector('[data-tool="sceneguide"]').value === expected.guide
+      && Math.abs(x - expected.camera.x) < .001 && Math.abs(y - expected.camera.y) < .001
+      && Math.abs(z - expected.camera.z) < .001;
+  }, {}, fittedGuide);
+  console.log('Reset Zoom restored the fitted zoom and position on the active guide.');
+
   const longLesson = structuredClone(lesson);
   const extraSteps = Array.from({ length: 30 }, (_, index) => ({
     id: `scroll-test-${index}`, pageId: 'page:one', shapeIds: ['shape:red'],

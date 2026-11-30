@@ -5750,6 +5750,11 @@ export default function LessonCanvas({
   );
   const previewGuideX = previewGuide ? previewGuide.x : 0;
   const previewGuideY = previewGuide ? previewGuide.y : 0;
+  const resetCanvasZoom = () => {
+    if (!editor || globalAudioPlaying || audioCountdown !== null) return;
+    const guide = previewGuide || getActiveGuideForPage(editor.getCurrentPageId());
+    setSceneCamera(editor, { x: -guide.x, y: -guide.y, z: sceneLayout ? 1 : 0.75 }, { force: true });
+  };
   useLayoutEffect(() => {
     if (!editor || !previewPageId) return;
     if (!audioSyncDocked && !audioSyncViewRef.current) return;
@@ -6821,6 +6826,19 @@ export default function LessonCanvas({
           </button>
         )}
         {/* Present and Lock/Unlock sit outside the scrollable toolbar. */}
+        {!showPublicCanvas && (
+          <button
+            type="button"
+            aria-label="Reset zoom"
+            title="Reset canvas zoom and center the current guide"
+            disabled={!canvasReady || globalAudioPlaying || audioCountdown !== null}
+            onClick={resetCanvasZoom}
+            className="ml-2 flex shrink-0 touch-manipulation items-center gap-1.5 rounded-lg border border-blue-500/30 bg-[#101214] px-2 py-2 text-xs font-medium text-blue-300 hover:border-blue-400/40 disabled:opacity-40 sm:px-3"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Reset Zoom</span>
+          </button>
+        )}
         {isLocked && !showPublicCanvas && (
           <button type="button" onClick={togglePresentation} aria-label="Present" title="Present"
             className="ml-2 flex shrink-0 items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2 py-2 text-xs font-medium text-blue-300 hover:bg-blue-500/20 sm:px-3">
