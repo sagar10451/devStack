@@ -159,7 +159,7 @@ try {
     return Number(opacity);
   }, { start, end });
   assert.ok(previewOpacity > 0 && previewOpacity < 1, 'the preview must let content show through while the stroke is in progress');
-  assert.equal(await page.$(queueButton), null, 'Brush Highlight should join the timeline automatically');
+  await waitCount(1);
   await page.waitForFunction(() => document.querySelector('[role="alert"]')?.textContent.includes('Stroke interrupted'));
 
   const drawLoop = async (tool, y) => {
@@ -179,12 +179,7 @@ try {
   const checkDrawings = async expected => {
     const data = await save();
     assert.deepEqual(drawingTypes(data), expected);
-    const inserted = data.animationSteps.filter(step => drawingLabels.includes(step.label));
-    assert.deepEqual(inserted.map(step => step.label), drawingLabels.slice(0, expected.length));
-    const pageEnd = data.animationSteps.findLastIndex(step => step.pageId === 'page:one');
-    assert.deepEqual(data.animationSteps.slice(pageEnd - expected.length, pageEnd + 1).map(step => step.id),
-      [freeS.stepId, ...inserted.map(step => step.id)]);
-    assert.equal(data.animationSteps[pageEnd + 1].pageId, 'page:two');
+    assert.ok(!data.animationSteps.some(step => drawingLabels.includes(step.label)), 'drawing and redo keep strokes in the queue');
   };
   await checkDrawings(['highlight', 'glow', 'no-blur']);
   for (const expected of [['highlight', 'glow'], ['highlight'], []]) {
@@ -202,6 +197,20 @@ try {
   console.log('Brush preview opacity and toolbar Undo/Redo for all three drawing tools passed.');
 
   const strokeDrafts = (await save()).highlightRegions.filter(region => region.id !== freeS.id);
+  await page.click(queueButton);
+  const queueSequence = [2, 0, 1].map(index => strokeDrafts[index].id);
+  for (const [index, id] of queueSequence.entries()) {
+    const badge = `[data-queue-badge="${id}"]`;
+    await page.waitForSelector(badge, { visible: true });
+    await page.click(badge);
+    await waitCount(queueSequence.length - index - 1);
+  }
+  const queuedDrawings = await save();
+  const pageEnd = queuedDrawings.animationSteps.findLastIndex(step => step.pageId === 'page:one');
+  const stepSequence = queueSequence.map(id => strokeDrafts.find(region => region.id === id).stepId);
+  assert.deepEqual(queuedDrawings.animationSteps.slice(pageEnd - queueSequence.length, pageEnd + 1).map(step => step.id),
+    [freeS.stepId, ...stepSequence], 'queue clicks set the order at the end of the current page');
+  assert.equal(queuedDrawings.animationSteps[pageEnd + 1].pageId, 'page:two');
   const soundSwitch = 'input[role="switch"]';
   const selectStroke = async id => {
     const target = `[data-queue-edit="${id}"]`;

@@ -5,12 +5,13 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 const base = process.env.VIDEO_TEST_URL || 'http://127.0.0.1:5173';
+const renderer = process.argv.includes('--remotion') ? 'remotion' : 'standard';
 const directory = await mkdtemp(join(tmpdir(), 'devstack-video-test-'));
 const fixture = join(directory, 'fixture.json');
 execFileSync(process.execPath, ['scripts/create-video-fixture.mjs', fixture], { stdio: 'inherit' });
 const payload = JSON.parse(await readFile(fixture, 'utf8'));
 async function submit(value) {
-  const response = await fetch(`${base}/__video-export`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+  const response = await fetch(`${base}/__video-export`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...value, options: { ...value.options, renderer } }) });
   const body = await response.json();
   return { status: response.status, body };
 }
@@ -31,6 +32,7 @@ while (Date.now() < deadline) {
   await new Promise(resolve => setTimeout(resolve, 500));
 }
 assert.equal(status.state, 'complete', status.error || 'Export timed out.');
+assert.equal(status.renderer, renderer);
 const output = join(directory, 'fixture.mp4');
 const response = await fetch(`${base}${status.downloadUrl}`);
 assert.equal(response.status, 200);

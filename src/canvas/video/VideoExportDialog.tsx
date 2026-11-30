@@ -5,6 +5,7 @@ import type { VideoPayload } from './timeline';
 
 interface JobStatus {
   id: string; state: string; framesRendered: number; frameCount: number; duration: number;
+  renderer?: 'standard' | 'remotion';
   error?: string; downloadUrl?: string;
 }
 export default function VideoExportDialog({ payload, onClose }: { payload: VideoPayload; onClose: () => void }) {
@@ -60,14 +61,14 @@ export default function VideoExportDialog({ payload, onClose }: { payload: Video
     void poll();
     return () => { controller.abort(); clearTimeout(timeout); };
   }, [jobId, running, storageKey]);
-  const start = async () => {
+  const start = async (renderer: NonNullable<VideoPayload['options']['renderer']>) => {
     setStarting(true); setError('');
     try {
-      const response = await fetch('/__video-export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, options }) });
+      const response = await fetch('/__video-export', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, options: { ...options, renderer } }) });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || 'Export could not start.');
       sessionStorage.setItem(storageKey, result.id);
-      setJob({ ...result, state: 'preparing', framesRendered: 0, frameCount: 0, duration: 0 });
+      setJob({ ...result, renderer, state: 'preparing', framesRendered: 0, frameCount: 0, duration: 0 });
     } catch (error) { setError((error as Error).message); }
     finally { setStarting(false); }
   };
@@ -98,7 +99,7 @@ export default function VideoExportDialog({ payload, onClose }: { payload: Video
       {!payload.lesson.globalAudioFile && <p className="text-xs text-slate-400">No narration file is attached. Only attached step audio, enabled music and timeline sound effects will be included.</p>}
       {(error || job?.error) && <p role="alert" className="whitespace-pre-wrap text-sm text-red-300 bg-red-400/10 rounded p-3">{error || job?.error}</p>}
       {job && <div className="space-y-2 text-sm" role="status" aria-live="polite">
-        <p>{job.state === 'complete' ? 'Video passed validation and is ready.' : job.state === 'rendering' ? `Rendering frame ${job.framesRendered} of ${job.frameCount}` : job.state === 'validating' ? 'Checking video dimensions, frame count and audio…' : job.state === 'encoding' ? 'Encoding audio and video…' : job.state === 'preparing' ? 'Preparing images, fonts and audio…' : job.state}</p>
+        <p>{job.state === 'complete' ? 'Video passed validation and is ready.' : job.state === 'rendering' ? `${job.renderer === 'remotion' ? 'Remotion' : 'Rendering'} · ${job.framesRendered} of ${job.frameCount} frames` : job.state === 'validating' ? 'Checking video dimensions, frame count and audio…' : job.state === 'encoding' ? 'Encoding audio and video…' : job.state === 'preparing' ? job.renderer === 'remotion' ? 'Preparing Remotion and lesson assets…' : 'Preparing images, fonts and audio…' : job.state}</p>
         {running && <progress value={job.framesRendered} max={job.frameCount || 1} className="w-full" />}
       </div>}
       <div ref={previewHost} className="w-full">
@@ -111,7 +112,10 @@ export default function VideoExportDialog({ payload, onClose }: { payload: Video
         {job?.state === 'complete' && <video controls preload="metadata" src={`${job.downloadUrl}?inline=1`} className="w-full" />}
       </div>
       <div className="flex gap-3">
-        {!job && <button onClick={() => void start()} disabled={starting || preflight.length > 0} className="px-4 py-2 rounded bg-cyan-600 text-white disabled:opacity-40">{starting ? 'Starting…' : 'Create MP4'}</button>}
+        {!job && <>
+          <button onClick={() => void start('remotion')} disabled={starting || preflight.length > 0} className="px-4 py-2 rounded bg-cyan-600 text-white disabled:opacity-40">{starting ? 'Starting…' : 'Fast Export (Remotion)'}</button>
+          <button onClick={() => void start('standard')} disabled={starting || preflight.length > 0} className="px-4 py-2 border border-white/20 rounded disabled:opacity-40">Create MP4</button>
+        </>}
         {running && <button onClick={() => void cancel()} className="px-4 py-2 rounded border border-red-400/40 text-red-300">Cancel export</button>}
         {job?.downloadUrl && <a href={job.downloadUrl} download="lesson-1080p.mp4" className="px-4 py-2 rounded bg-cyan-600 text-white">Download MP4</a>}
         {job && !running && <button onClick={() => { sessionStorage.removeItem(storageKey); setJob(null); setError(''); setPreviewReady(false); setPreviewFrame(0); }} className="px-4 py-2 border border-white/20 rounded">{job.state === 'complete' ? 'New export' : 'Try again'}</button>}

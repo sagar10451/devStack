@@ -518,7 +518,7 @@ export default function LessonCanvas({
     return numbers;
   }, [queueOrder, pendingRegions]);
   const queueUndo = useRef<string[]>([]);
-  const queueRedo = useRef<{ region: HighlightRegion; step?: AnimationStep }[]>([]);
+  const queueRedo = useRef<HighlightRegion[]>([]);
   const [brushDiameter, setBrushDiameter] = useState(24);
   const [brushError, setBrushError] = useState('');
   const [showQueueReview, setShowQueueReview] = useState(false);
@@ -944,30 +944,24 @@ export default function LessonCanvas({
   const findQueueDraftHistory = useCallback((redo: boolean, drawingToolsOnly: boolean) => {
     const ed = editorRef.current;
     if (!ed || isLockedRef.current) return;
-    const steps = new Map(animationStepsRef.current.map(step => [step.id, step]));
-    const isDrawingToolStroke = (region: HighlightRegion) => DRAWING_HISTORY_LABELS.has(queuedRegionStep(region).label);
+    const steps = new Set(animationStepsRef.current.map(step => step.id));
+    const isEligible = (region: HighlightRegion | undefined): region is HighlightRegion =>
+      !!region && !steps.has(region.stepId) && (!drawingToolsOnly || DRAWING_HISTORY_LABELS.has(queuedRegionStep(region).label));
     if (redo) {
-      const index = queueRedo.current.findLastIndex(({ region }) => !steps.has(region.stepId)
-        && (!drawingToolsOnly || isDrawingToolStroke(region)) && !!ed.getShape(region.imageShapeId as TLShapeId));
-      if (index >= 0) return { index, ...queueRedo.current[index] };
+      const index = queueRedo.current.findLastIndex(region => isEligible(region) && !!ed.getShape(region.imageShapeId as TLShapeId));
+      if (index >= 0) return { index, region: queueRedo.current[index] };
       return;
     }
     const regionsById = new Map(highlightRegionsRef.current.map(region => [region.id, region]));
-    const index = queueUndo.current.findLastIndex(id => {
-      const region = regionsById.get(id);
-      if (!region) return false;
-      const step = steps.get(region.stepId);
-      if (isDrawingToolStroke(region)) return !step || matchesQueuedRegionStep(region, step);
-      return !drawingToolsOnly && !step;
-    });
+    const index = queueUndo.current.findLastIndex(id => isEligible(regionsById.get(id)));
     const region = index >= 0 ? regionsById.get(queueUndo.current[index]) : undefined;
-    if (region) return { index, region, step: steps.get(region.stepId) };
+    if (region) return { index, region };
   }, []);
 
   const applyQueueDraftHistory = useCallback((redo: boolean, drawingToolsOnly = false) => {
     const entry = findQueueDraftHistory(redo, drawingToolsOnly);
     if (!entry) return false;
-    const { index, region, step } = entry;
+    const { index, region } = entry;
     const regions = highlightRegionsRef.current;
     if (redo) {
       if (region.brush && hasBlockingBrushOverlap(region.brush, regions.filter(other => other.pageId === region.pageId && other.imageShapeId === region.imageShapeId))) {
@@ -979,18 +973,11 @@ export default function LessonCanvas({
       highlightRegionsRef.current = [...regions, region];
     } else {
       queueUndo.current.splice(index, 1);
-      queueRedo.current.push({ region, step });
+      queueRedo.current.push(region);
       highlightRegionsRef.current = regions.filter(candidate => candidate.id !== region.id);
     }
     setBrushError('');
     setHighlightRegions(highlightRegionsRef.current);
-    if (step) {
-      const steps = animationStepsRef.current;
-      const pageIds = editorRef.current?.getPages().map(page => page.id) ?? [];
-      const updated = redo ? insertTimelineStepOnPage(steps, step, pageIds) : steps.filter(candidate => candidate.id !== step.id);
-      animationStepsRef.current = updated;
-      setAnimationSteps(updated);
-    }
     markDirty();
     return true;
   }, [findQueueDraftHistory, markDirty]);
@@ -5626,13 +5613,12 @@ export default function LessonCanvas({
     return times;
   }, [editor, animationSteps, globalAudioDurations, pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes, roughMode]);
   const introPlayback = useIntroPlayback({ locked: isLocked, steps: animationSteps, currentStep, audioPlaying: globalAudioPlaying, audioRef: globalAudioRef, getAudioStarts: getIntroAudioStarts, sheen: introSheen });
-  const addStroke = (region: HighlightRegion) => {
+  const addQueueDraft = (region: HighlightRegion) => {
     setBrushError('');
     queueUndo.current.push(region.id);
     queueRedo.current = [];
     highlightRegionsRef.current = [...highlightRegionsRef.current, region];
     setHighlightRegions(highlightRegionsRef.current);
-    if (DRAWING_HISTORY_LABELS.has(queuedRegionStep(region).label)) queueRegion(region);
     markDirty();
   };
 
@@ -5652,7 +5638,7 @@ export default function LessonCanvas({
         ? { type: 'highlight', color: highlightColor }
         : { type: 'mask', color: '#1a1a1a', revealType: 'swipe' }),
     };
-    addStroke(region);
+    addQueueDraft(region);
   };
 
   const queueRegion = (region: HighlightRegion) => {
@@ -7756,7 +7742,7 @@ export default function LessonCanvas({
                         }),
                       };
                       if (requiresQueue) {
-                        addStroke(newRegion);
+                        addQueueDraft(newRegion);
                         return;
                       }
                       const camNow = getSceneCamera(editor);

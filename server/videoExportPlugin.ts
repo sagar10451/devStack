@@ -1,13 +1,15 @@
 import type { Plugin } from 'vite';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createReadStream, existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve, sep } from 'node:path';
+import { basename, extname, join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import puppeteer from 'puppeteer-core';
 import { compareRasterFrames } from './frameComparison.ts';
+import { createFrameRunManifest } from './videoFrameRuns.ts';
+import { renderRemotionVideo } from './remotionVideo.ts';
 import { compileVideoTimeline, includedVideoRecords, VIDEO, videoPreflight } from '../src/canvas/video/timeline.ts';
 import type { VideoPayload, VideoTimeline } from '../src/canvas/video/timeline.ts';
 import { BRUSH_BW_LABEL } from '../src/canvas/brushMask.ts';
@@ -17,7 +19,7 @@ import { INTRO_SHEEN_VOLUME } from '../src/canvas/intro/playback.ts';
 type JobState = 'preparing' | 'rendering' | 'encoding' | 'validating' | 'complete' | 'failed' | 'cancelled';
 interface RenderMetrics {
   capturedFrames: number; reusedFrames: number; preparationMs: number; renderMs: number;
-  seekMs: number; captureMs: number; encoderWriteMs: number;
+  seekMs: number; captureMs: number; captureWriteMs: number; videoEncodingMs: number;
   encodingMs: number; validationMs: number; totalMs: number;
 }
 interface Job {
@@ -25,6 +27,7 @@ interface Job {
   frameCount: number; duration: number; audioDuration: number; error?: string;
   output?: string; controller: AbortController;
   metrics?: RenderMetrics;
+  remotionBundle?: string;
 }
 interface Track { file: string; start: number; volume: number; loop?: boolean; length?: number }
 const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
@@ -156,7 +159,11 @@ async function validateVideo(file: string, timeline: VideoTimeline, hasAudio: bo
   const probe = JSON.parse(await command(ffprobe, ['-v', 'error', '-count_frames', '-show_streams', '-show_format', '-of', 'json', file], signal));
   const video = probe.streams.find((stream: { codec_type: string }) => stream.codec_type === 'video');
   if (!video || video.width !== VIDEO.width || video.height !== VIDEO.height || video.r_frame_rate !== `${VIDEO.fps}/1` || Number(video.nb_read_frames) !== timeline.frameCount || Math.abs(Number(video.duration) - timeline.duration) > .002) throw new Error('Output failed resolution, frame count or duration validation.');
-  if (hasAudio && !probe.streams.some((stream: { codec_type: string }) => stream.codec_type === 'audio')) throw new Error('The output audio track is missing.');
+  const audio = probe.streams.find((stream: { codec_type: string }) => stream.codec_type === 'audio');
+  if (hasAudio && !audio) throw new Error('The output audio track is missing.');
+  if (hasAudio && (!Number.isFinite(Number(audio?.duration)) || Math.abs(Number(audio.duration) - timeline.duration) > .024)) {
+    throw new Error('The output audio track does not match the video duration.');
+  }
   await command(ffmpeg, ['-v', 'error', '-xerror', '-i', file, '-f', 'null', '-'], signal);
   return { width: video.width, height: video.height, fps: VIDEO.fps, frames: Number(video.nb_read_frames), duration: Number(video.duration), audio: hasAudio };
 }
@@ -165,7 +172,7 @@ export async function renderVideoJob(job: Job, baseURL: string, projectRoot: str
   const started = performance.now();
   const metrics: RenderMetrics = {
     capturedFrames: 0, reusedFrames: 0, preparationMs: 0, renderMs: 0,
-    seekMs: 0, captureMs: 0, encoderWriteMs: 0, encodingMs: 0, validationMs: 0, totalMs: 0,
+    seekMs: 0, captureMs: 0, captureWriteMs: 0, videoEncodingMs: 0, encodingMs: 0, validationMs: 0, totalMs: 0,
   };
   job.metrics = metrics;
   const work = await mkdtemp(join(tmpdir(), 'devstack-video-'));
@@ -178,79 +185,87 @@ export async function renderVideoJob(job: Job, baseURL: string, projectRoot: str
     await freezeImages(job, baseURL);
     const { timeline, tracks } = await prepareAudio(job, work, projectRoot);
     job.duration = timeline.duration; job.frameCount = timeline.frameCount;
-    const chrome = process.env.CHROME_PATH || ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
-    if (!chrome) throw new Error('Chrome is required for local video rendering. Install Chrome or set CHROME_PATH.');
-    browser = await puppeteer.launch({ executablePath: chrome, headless: true, defaultViewport: { width: VIDEO.width, height: VIDEO.height, deviceScaleFactor: 1 }, args: ['--hide-scrollbars', '--disable-background-networking'] });
-    signal.addEventListener('abort', () => { void browser?.close().catch(() => {}); }, { once: true });
-    signal.throwIfAborted();
-    browserVersion = await browser.version();
-    job.state = 'rendering';
-    const page = await browser.newPage();
-    const captureSession = await page.createCDPSession();
-    const captureFrame = async () => {
-      const result = await frameDeadline(captureSession.send('Page.captureScreenshot', {
-        format: 'png', fromSurface: true, captureBeyondViewport: false,
-        clip: { x: 0, y: 0, width: VIDEO.width, height: VIDEO.height, scale: 1 },
-      }));
-      return Buffer.from(result.data, 'base64');
-    };
-    let pageError: string | undefined;
-    page.on('pageerror', error => { pageError = String(error); });
-    await page.goto(`${baseURL}/__video-render?job=${job.id}`, { waitUntil: 'networkidle0', timeout: 60000 });
-    await page.waitForFunction(() => { const api = globalThis as unknown as { __lessonVideo?: unknown; __lessonVideoError?: string }; return api.__lessonVideo || api.__lessonVideoError; }, { timeout: 60000 });
-    const initialError = await page.evaluate(() => (globalThis as unknown as { __lessonVideoError?: string }).__lessonVideoError);
-    if (initialError) throw new Error(initialError);
-    metrics.preparationMs = Math.round(performance.now() - started);
-    const renderStarted = performance.now();
-    job.state = 'rendering';
     const silent = join(work, 'silent.mp4');
-    const encoder = spawn(ffmpeg, ['-v', 'error', '-y', '-f', 'image2pipe', '-vcodec', 'png', '-framerate', String(VIDEO.fps), '-i', 'pipe:0', '-an', '-c:v', 'libx264', '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p', '-frames:v', String(timeline.frameCount), '-movflags', '+faststart', silent], { signal, stdio: ['pipe', 'ignore', 'pipe'] });
-    let encodingError = '';
-    encoder.stderr.on('data', chunk => { encodingError = (encodingError + chunk).slice(-8000); });
-    const encoded = new Promise<void>((accept, reject) => {
-      encoder.on('error', reject);
-      encoder.on('close', code => code === 0 ? accept() : reject(new Error(`Video encoding failed: ${encodingError}`)));
-    });
-    // Always attach a rejection handler while frames are being produced.
-    void encoded.catch(() => {});
-    encoder.stdin.on('error', () => {});
-    let firstFrame: Buffer | undefined;
-    let seekConsistency: ReturnType<typeof compareRasterFrames> | 'exact' = 'exact';
-    let cachedPNG: Uint8Array | undefined;
-    let reuseUntil = 0;
-    try {
-      for (let frame = 0; frame < timeline.frameCount; frame++) {
+    let seekConsistency: ReturnType<typeof compareRasterFrames> | 'exact' | undefined;
+    if (job.payload.options.renderer === 'remotion') {
+      let renderStarted = performance.now();
+      await renderRemotionVideo({
+        projectRoot, work, baseURL, jobId: job.id, frameCount: timeline.frameCount, output: silent, signal,
+        onBundleReady: directory => {
+          job.remotionBundle = directory;
+          job.state = 'rendering';
+        },
+        onStart: () => {
+          renderStarted = performance.now();
+          metrics.preparationMs = Math.round(renderStarted - started);
+        },
+        onProgress: frames => {
+          job.framesRendered = frames;
+          metrics.capturedFrames = frames;
+        },
+      });
+      job.remotionBundle = undefined;
+      metrics.renderMs = Math.round(performance.now() - renderStarted);
+    } else {
+      const chrome = process.env.CHROME_PATH || ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
+      if (!chrome) throw new Error('Chrome is required for local video rendering. Install Chrome or set CHROME_PATH.');
+      browser = await puppeteer.launch({ executablePath: chrome, headless: true, defaultViewport: { width: VIDEO.width, height: VIDEO.height, deviceScaleFactor: 1 }, args: ['--hide-scrollbars', '--disable-background-networking'] });
+      signal.addEventListener('abort', () => { void browser?.close().catch(() => {}); }, { once: true });
+      signal.throwIfAborted();
+      browserVersion = await browser.version();
+      job.state = 'rendering';
+      const page = await browser.newPage();
+      const captureSession = await page.createCDPSession();
+      const captureFrame = async () => {
+        const result = await frameDeadline(captureSession.send('Page.captureScreenshot', {
+          format: 'png', fromSurface: true, captureBeyondViewport: false,
+          clip: { x: 0, y: 0, width: VIDEO.width, height: VIDEO.height, scale: 1 },
+        }));
+        return Buffer.from(result.data, 'base64');
+      };
+      let pageError: string | undefined;
+      page.on('pageerror', error => { pageError = String(error); });
+      await page.goto(`${baseURL}/__video-render?job=${job.id}`, { waitUntil: 'networkidle0', timeout: 60000 });
+      await page.waitForFunction(() => { const api = globalThis as unknown as { __lessonVideo?: unknown; __lessonVideoError?: string }; return api.__lessonVideo || api.__lessonVideoError; }, { timeout: 60000 });
+      const initialError = await page.evaluate(() => (globalThis as unknown as { __lessonVideoError?: string }).__lessonVideoError);
+      if (initialError) throw new Error(initialError);
+      metrics.preparationMs = Math.round(performance.now() - started);
+      const renderStarted = performance.now();
+      job.state = 'rendering';
+      let firstFrame: Buffer | undefined;
+      seekConsistency = 'exact';
+      const runs: { file: string; start: number; end: number }[] = [];
+      for (let frame = 0; frame < timeline.frameCount;) {
         signal.throwIfAborted();
         if (pageError) throw new Error(`Video stage error: ${pageError}`);
-        if (!cachedPNG || frame >= reuseUntil) {
-          const seekStarted = performance.now();
-          const result = await frameDeadline(page.evaluate(async frame => {
-            return await (globalThis as unknown as { __lessonVideo: { seekFrame: (frame: number) => Promise<{ reuseUntilFrame?: number } | void> } }).__lessonVideo.seekFrame(frame);
-          }, frame));
-          const captureStarted = performance.now();
-          metrics.seekMs += captureStarted - seekStarted;
-          cachedPNG = await captureFrame();
-          metrics.captureMs += performance.now() - captureStarted;
-          reuseUntil = result && Number.isInteger(result.reuseUntilFrame) && result.reuseUntilFrame! > frame ? Math.min(timeline.frameCount, result.reuseUntilFrame!) : frame + 1;
-          metrics.capturedFrames++;
-        } else metrics.reusedFrames++;
-        if (frame === 0) firstFrame = Buffer.from(cachedPNG);
+        const seekStarted = performance.now();
+        const result = await frameDeadline(page.evaluate(async frame => {
+          return await (globalThis as unknown as { __lessonVideo: { seekFrame: (frame: number) => Promise<{ reuseUntilFrame?: number } | void> } }).__lessonVideo.seekFrame(frame);
+        }, frame));
+        const captureStarted = performance.now();
+        metrics.seekMs += captureStarted - seekStarted;
+        const png = await captureFrame();
+        metrics.captureMs += performance.now() - captureStarted;
+        const reuseUntil = result && Number.isInteger(result.reuseUntilFrame) && result.reuseUntilFrame! > frame
+          ? Math.min(timeline.frameCount, result.reuseUntilFrame!) : frame + 1;
+        if (frame === 0) firstFrame = png;
+        const file = `capture-${frame}.png`;
         const writeStarted = performance.now();
-        await new Promise<void>((accept, reject) => encoder.stdin.write(cachedPNG!, error => error ? reject(error) : accept()));
-        metrics.encoderWriteMs += performance.now() - writeStarted;
-        job.framesRendered = frame + 1;
+        await writeFile(join(work, file), png, { signal });
+        metrics.captureWriteMs += performance.now() - writeStarted;
+        runs.push({ file, start: frame, end: reuseUntil });
+        metrics.capturedFrames++;
+        metrics.reusedFrames += reuseUntil - frame - 1;
+        job.framesRendered = reuseUntil;
+        frame = reuseUntil;
       }
-      // Finish the encoder before the backward-seek check, so a browser wait
-      // cannot leave an encoder blocked indefinitely on its input pipe.
-      encoder.stdin.end();
-      await encoded;
-      // Catch history-dependent rendering: the first frame must be identical
-      // after seeking back from the final page/effect state.
+      // Catch history-dependent rendering after seeking back from the final scene.
+      if (!firstFrame) throw new Error('No video frames were captured.');
       await frameDeadline(page.evaluate(async () => { await (globalThis as unknown as { __lessonVideo: { seekFrame: (frame: number) => Promise<void> } }).__lessonVideo.seekFrame(0); }));
       const repeated = await captureFrame();
-      if (!firstFrame?.equals(Buffer.from(repeated))) {
+      if (!firstFrame.equals(repeated)) {
         const decode = async (png: Uint8Array, name: string) => {
-          const file = join(work, name); await writeFile(file, png);
+          const file = join(work, name); await writeFile(file, png, { signal });
           return await new Promise<Buffer>((resolve, reject) => {
             const child = spawn(ffmpeg, ['-v', 'error', '-i', file, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], { signal, killSignal: 'SIGKILL' });
             const chunks: Buffer[] = []; let error = '';
@@ -260,29 +275,46 @@ export async function renderVideoJob(job: Job, baseURL: string, projectRoot: str
             child.on('close', code => code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error(`Frame validation failed: ${error}`)));
           });
         };
-        const [a, b] = await Promise.all([decode(firstFrame!, 'first.png'), decode(repeated, 'repeated.png')]);
+        const [a, b] = await Promise.all([decode(firstFrame, 'first.png'), decode(repeated, 'repeated.png')]);
         seekConsistency = compareRasterFrames(a, b, VIDEO.width, VIDEO.height);
         if (!seekConsistency.matches) throw new Error('The scene changed when seeking backwards. Export stopped to avoid an inconsistent video.');
       }
-    } catch (error) { encoder.stdin.destroy(); encoder.kill('SIGKILL'); await encoded.catch(() => {}); throw error; }
-    metrics.renderMs = Math.round(performance.now() - renderStarted);
-    metrics.seekMs = Math.round(metrics.seekMs);
-    metrics.captureMs = Math.round(metrics.captureMs);
-    metrics.encoderWriteMs = Math.round(metrics.encoderWriteMs);
-    await browser.close(); browser = undefined;
+      metrics.renderMs = Math.round(performance.now() - renderStarted);
+      metrics.seekMs = Math.round(metrics.seekMs);
+      metrics.captureMs = Math.round(metrics.captureMs);
+      metrics.captureWriteMs = Math.round(metrics.captureWriteMs);
+      await browser.close(); browser = undefined;
+      job.state = 'encoding';
+      const videoEncodingStarted = performance.now();
+      const manifest = join(work, 'frames.ffconcat');
+      await writeFile(manifest, createFrameRunManifest(runs, VIDEO.fps), { signal });
+      await command(ffmpeg, [
+        '-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', manifest,
+        '-vf', `fps=${VIDEO.fps}:start_time=0`, '-an', '-c:v', 'libx264',
+        '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p', '-frames:v',
+        String(timeline.frameCount), '-movflags', '+faststart', silent,
+      ], signal);
+      metrics.videoEncodingMs = Math.round(performance.now() - videoEncodingStarted);
+    }
     job.state = 'encoding';
-    const encodingStarted = performance.now();
+    const audioEncodingStarted = performance.now();
     const output = join(work, 'validated.mp4');
     if (tracks.length) {
-      const args = ['-v', 'error', '-y', '-i', silent];
+      const audio = join(work, 'mixed.m4a');
+      const args = ['-v', 'error', '-y'];
       tracks.forEach(track => { if (track.loop) args.push('-stream_loop', '-1'); args.push('-i', track.file); });
-      const filters = tracks.map((track, index) => `[${index + 1}:a]aresample=48000,asetpts=PTS-STARTPTS${track.length ? `,atrim=duration=${track.length}` : ''},volume=${track.volume},adelay=${Math.round(track.start * 48000)}S:all=1[a${index}]`);
+      args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono');
+      const filters = tracks.map((track, index) => `[${index}:a]aresample=48000,asetpts=PTS-STARTPTS${track.length ? `,atrim=duration=${track.length}` : ''},volume=${track.volume},adelay=${Math.round(track.start * 48000)}S:all=1[a${index}]`);
       const outputSamples = Math.round(timeline.duration * 48000);
-      filters.push(`${tracks.map((_, index) => `[a${index}]`).join('')}amix=inputs=${tracks.length}:normalize=0:duration=longest,apad=whole_len=${outputSamples},atrim=end_sample=${outputSamples}[mixed]`);
-      args.push('-filter_complex', filters.join(';'), '-map', '0:v:0', '-map', '[mixed]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-t', String(timeline.duration), '-movflags', '+faststart', output);
+      // Keep a silent input running until the exact end of the lesson, including
+      // sections after the final narration or sound effect has finished.
+      filters.push(`[${tracks.length}:a]atrim=end_sample=${outputSamples}[silence]`);
+      filters.push(`${tracks.map((_, index) => `[a${index}]`).join('')}[silence]amix=inputs=${tracks.length + 1}:normalize=0:duration=longest,atrim=end_sample=${outputSamples}[mixed]`);
+      args.push('-filter_complex', filters.join(';'), '-map', '[mixed]', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', audio);
       await command(ffmpeg, args, signal);
+      await command(ffmpeg, ['-v', 'error', '-y', '-i', silent, '-i', audio, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output], signal);
     } else await copyFile(silent, output);
-    metrics.encodingMs = Math.round(performance.now() - encodingStarted);
+    metrics.encodingMs = metrics.videoEncodingMs + Math.round(performance.now() - audioEncodingStarted);
     job.state = 'validating';
     const validationStarted = performance.now();
     const validation = { ...await validateVideo(output, timeline, tracks.length > 0, signal), seekConsistency };
@@ -292,7 +324,7 @@ export async function renderVideoJob(job: Job, baseURL: string, projectRoot: str
     await mkdir(directory, { recursive: true });
     const destination = join(directory, `${job.id}.mp4`);
     await copyFile(output, `${destination}.partial`);
-    await writeFile(join(directory, `${job.id}.json`), JSON.stringify({ title: job.payload.lesson.meta.title, validation, performance: metrics, chromeVersion: browserVersion, createdAt: new Date().toISOString() }, null, 2));
+    await writeFile(join(directory, `${job.id}.json`), JSON.stringify({ title: job.payload.lesson.meta.title, validation, performance: metrics, renderer: job.payload.options.renderer ?? 'standard', chromeVersion: browserVersion || undefined, createdAt: new Date().toISOString() }, null, 2));
     signal.throwIfAborted();
     await rename(`${destination}.partial`, destination);
     job.output = destination; job.state = 'complete';
@@ -300,6 +332,7 @@ export async function renderVideoJob(job: Job, baseURL: string, projectRoot: str
     job.state = signal.aborted ? 'cancelled' : 'failed';
     job.error = signal.aborted ? undefined : (error as Error).message;
   } finally {
+    job.remotionBundle = undefined;
     await browser?.close().catch(() => {});
     await rm(work, { recursive: true, force: true });
     if (job.state !== 'complete') {
@@ -342,6 +375,7 @@ export function videoExportPlugin(): Plugin {
             if ([...jobs.values()].some(job => !['complete', 'failed', 'cancelled'].includes(job.state))) return json(response, 409, { error: 'Another export is running. Wait for it or cancel it.' });
             const payload = await body(request);
             if (!payload?.lesson || !payload.options?.background || typeof payload.siteId !== 'string') throw new Error('Invalid video export request.');
+            if (payload.options.renderer !== undefined && !['standard', 'remotion'].includes(payload.options.renderer)) throw new Error('Invalid video renderer.');
             const errors = videoPreflight(payload.lesson);
             if (errors.length) return json(response, 422, { error: errors.join('\n') });
             const timeline = compileVideoTimeline(payload.lesson, 0, payload.options.tailSeconds);
@@ -353,6 +387,20 @@ export function videoExportPlugin(): Plugin {
           }
           const job = jobs.get(parts[0]);
           if (!job) return json(response, 404, { error: 'Video export session not found.' });
+          if (parts[1] === 'remotion' && (request.method === 'GET' || request.method === 'HEAD')) {
+            if (!job.remotionBundle || parts.length > 3) return json(response, 404, { error: 'Remotion bundle is unavailable.' });
+            const name = parts[2] ?? 'index.html';
+            const types: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.map': 'application/json' };
+            const contentType = types[extname(name)];
+            if (!contentType || !/^[\w.-]+$/.test(name)) return json(response, 404, { error: 'Remotion asset not found.' });
+            const contents = await readFile(projectFile(job.remotionBundle, name)).catch(() => null);
+            if (!contents) return json(response, 404, { error: 'Remotion asset not found.' });
+            response.setHeader('Content-Type', contentType);
+            response.setHeader('Content-Length', contents.length);
+            response.setHeader('Cache-Control', 'no-store');
+            response.end(request.method === 'HEAD' ? undefined : contents);
+            return;
+          }
           if (parts[1] === 'cancel' && request.method === 'POST') {
             if (!['complete', 'failed', 'cancelled'].includes(job.state)) job.controller.abort();
             return json(response, 200, { cancelled: true });
@@ -380,7 +428,7 @@ export function videoExportPlugin(): Plugin {
             } else { response.setHeader('Content-Length', size); createReadStream(job.output).pipe(response); }
             return;
           }
-          return json(response, 200, { id: job.id, state: job.state, framesRendered: job.framesRendered, frameCount: job.frameCount, duration: job.duration, error: job.error, metrics: job.metrics, downloadUrl: job.state === 'complete' ? `/__video-export/${job.id}/download` : undefined });
+          return json(response, 200, { id: job.id, state: job.state, renderer: job.payload.options.renderer ?? 'standard', framesRendered: job.framesRendered, frameCount: job.frameCount, duration: job.duration, error: job.error, metrics: job.metrics, downloadUrl: job.state === 'complete' ? `/__video-export/${job.id}/download` : undefined });
         } catch (error) { json(response, 400, { error: (error as Error).message }); }
       });
     },

@@ -32,13 +32,13 @@ Run `npm run test:intro` with the local editor running to check automatic setup,
 
 ## Local video export
 
-Run the local editor with `npm run dev`. Video export requires Node 22+, Google Chrome, and `ffmpeg` / `ffprobe` on PATH. Optional `CHROME_PATH`, `FFMPEG_PATH`, and `FFPROBE_PATH` environment variables can point to their installed executables. These tools run locally; a cloud service or macOS screen recording is not needed.
+Run the local editor with `npm run dev`. Video export requires Node 22+ and `ffmpeg` / `ffprobe` on PATH. **Create MP4** uses Google Chrome. **Fast Export (Remotion)** uses a separate Chrome Headless Shell, which Remotion downloads on first use if needed. Both export locally. Optional `CHROME_PATH`, `FFMPEG_PATH`, and `FFPROBE_PATH` environment variables can point to installed executables.
 
 1. Arrange the lesson in **16:9 Scene** mode. On pages with several guides, view each guide and capture its camera using **Lock** on the timeline step that begins that view. The editing guide selector does not define video order.
 2. Set durations in **Audio Sync**. Rough-mode exports require ordered audio start times on every camera group. Every recorded laser stroke needs a saved **Laser Sync** start time. Attach any missing step audio clips before exporting.
-3. Click **Export video** beside **16:9 Scene**, choose narration, background music, and a final hold, then click **Create MP4**.
+3. In the locked toolbar, click **Export video**, choose narration, background music, and a final hold, then choose **Fast Export (Remotion)** or **Create MP4**.
 4. The export copies the lesson, images, and audio, then renders exact timeline frames at 1920 × 1080 / 30 fps. The frame slider previews the same renderer. After preparation, you can close the dialog and reopen it to check progress while keeping the dev server running. **Cancel export** stops the job.
-5. **Download MP4** appears only after checking video dimensions, frame count, duration, audio presence, a full decode, and whether seeking back to the first frame produces a consistent image (allowing only tiny antialiasing differences). Validated MP4s and validation reports are also kept in `data/video-exports/` (ignored by Git).
+5. **Download MP4** appears after checking video dimensions, frame count, duration, expected audio, and a full decode. The standard exporter also checks the first frame after a backward seek. Validated MP4s and validation reports are also kept in `data/video-exports/` (ignored by Git).
 
 The initial renderer handles multiple pages/guides, still images, text and the existing custom canvas shapes, React Flow diagrams, entrance/idle animations, enter/exit/swap/blink/move/teleport, saved camera transitions, highlights, rectangular/freehand grayscale masks, pointer arrows, and recorded lasers. Narration, attached step clips (trims/loops/volume), enabled background music, and supported timeline sound effects are mixed from their source files. Rendering never opens an editable lesson or runs its autosave.
 

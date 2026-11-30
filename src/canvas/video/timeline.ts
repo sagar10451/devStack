@@ -43,6 +43,7 @@ export interface VideoTimeline {
   duration: number; frameCount: number;
 }
 export interface VideoOptions {
+  renderer?: 'standard' | 'remotion';
   tailSeconds: number;
   narration: boolean;
   background: { enabled: boolean; volume: number; loop: boolean };
