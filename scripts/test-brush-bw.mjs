@@ -124,10 +124,6 @@ try {
   const brushRegions = data => data.highlightRegions.filter(region => region.brush);
   const stepIds = data => data.animationSteps.filter(step => step.label === BRUSH_BW_LABEL).map(step => step.id);
   const waitCount = text => page.waitForFunction((selector, name) => document.querySelector(selector)?.textContent.trim() === name, {}, queueButton, `Queue strokes (${text})`);
-  const setBrushSize = value => page.$eval('[aria-label="Brush size"]', (input, value) => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, String(value));
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-  }, value);
 
   await mount(lesson);
   await clickLock('Locked');
@@ -461,7 +457,15 @@ try {
   };
   await wheel(-100);
   await zoomedIn(fittedZoom);
-  await setBrushSize(48);
+  const picker = '[aria-label="Brush size"]';
+  const custom = '[aria-label="Custom size in pixels"]';
+  await page.waitForSelector(picker, { visible: true });
+  assert.deepEqual(await page.$$eval(`${picker} button`, buttons => buttons.map(button => button.textContent.trim())),
+    ['15', '20', '25', '30', '35', '40', '45', 'C']);
+  await page.click(`${picker} [aria-label="Custom brush size"]`);
+  await page.locator(custom).fill('48');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector(custom, { hidden: true });
   await stroke('shape:red', [.12, .40], [.32, .40]);
   await waitCount(1);
   const newMask = '[data-region-id]:not([data-region-id="existing-free-s"])';
@@ -488,9 +492,15 @@ try {
   console.log('Trackpad zoom, two-finger pinch, and View Guide with the brush still active passed.');
   await page.mouse.move(pivot.x, pivot.y);
   await page.waitForSelector('[data-testid="brush-tip"][visibility="visible"]');
-  const largeTip = Number(await page.$eval('[data-testid="brush-tip"]', tip => tip.getAttribute('r')));
-  await setBrushSize(24);
-  await page.waitForFunction(radius => Number(document.querySelector('[data-testid="brush-tip"]')?.getAttribute('r')) < radius, {}, largeTip);
+  const tipMatchesSize = size => page.waitForFunction(expected => {
+    const tip = document.querySelector('[data-testid="brush-tip"]');
+    const zoom = window.__introEditor.getZoomLevel();
+    return tip && Math.abs(Number(tip.getAttribute('r')) * 2 / zoom - expected) < .01;
+  }, {}, size);
+  await tipMatchesSize(48);
+  await page.locator(`${picker} button::-p-text(25)`).click();
+  await page.waitForFunction(selector => document.querySelector(`${selector} button[aria-pressed="true"]`)?.textContent.trim() === '25', {}, picker);
+  await tipMatchesSize(25);
   await stroke('shape:red', [.12, .4375], [.32, .4375]);
   await waitCount(2);
   assert.equal(await page.$('[data-tool="editbrush"]'), null);
@@ -624,6 +634,66 @@ try {
   assert.equal(imageSteps.length, 2);
   assert.ok(imageSteps.every(step => step.cameraPosition.x < 0 && step.cameraPosition.z === 1));
   console.log('Automatic image fit passed: occupied guide preserved, one fresh guide per image, and separate timeline cameras.');
+
+  const longLesson = structuredClone(lesson);
+  const extraSteps = Array.from({ length: 30 }, (_, index) => ({
+    id: `scroll-test-${index}`, pageId: 'page:one', shapeIds: ['shape:red'],
+    label: `Scroll test ${index + 1}`, animation: 'appear', action: 'enter', duration: 100,
+  }));
+  longLesson.animationSteps.push(...extraSteps);
+  await mount(longLesson);
+  await clickLock('Locked');
+  await goTo('page:one', 'shape:red');
+  const penDrag = await page.createCDPSession();
+  const dragScrollbar = async (label, horizontal) => {
+    const scrollbar = `[role="scrollbar"][aria-label="${label}"]`;
+    await page.waitForSelector(`${scrollbar}[aria-valuenow="0"]`, { visible: true });
+    const { x, y, endX, endY } = await page.$eval(scrollbar, (element, horizontal) => {
+      const track = element.getBoundingClientRect();
+      const thumb = element.querySelector('[data-scrollbar-thumb]').getBoundingClientRect();
+      const x = thumb.x + thumb.width / 2;
+      const y = thumb.y + thumb.height / 2;
+      return { x, y, endX: horizontal ? track.right + 10 : x, endY: horizontal ? y : track.bottom + 10 };
+    }, horizontal);
+    await penDrag.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1, pointerType: 'pen' });
+    await penDrag.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: endX, y: endY, buttons: 1, pointerType: 'pen' });
+    await penDrag.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: endX, y: endY, button: 'left', clickCount: 1, pointerType: 'pen' });
+    await page.waitForFunction(selector => {
+      const bar = document.querySelector(selector);
+      const content = document.getElementById(bar.getAttribute('aria-controls'));
+      return Number(bar.getAttribute('aria-valuenow')) === Number(bar.getAttribute('aria-valuemax'))
+        && (bar.getAttribute('aria-orientation') === 'horizontal' ? content.scrollLeft : content.scrollTop) > 0;
+    }, {}, scrollbar);
+    return scrollbar;
+  };
+  const settings = 'button[title="Show/hide toolbar buttons"]';
+  await page.click(settings);
+  await dragScrollbar('Scroll Toolbar Settings', false);
+  await page.click(settings);
+  await page.evaluate(() => {
+    const editor = window.__introEditor;
+    editor.run(() => {
+      for (let index = 0; index < 20; index++) editor.createPage({ name: `Scroll page ${index + 1}` });
+    });
+  });
+  const pagesButton = 'button[aria-controls="lesson-pages"]';
+  await page.click(pagesButton);
+  await dragScrollbar('Scroll Pages', false);
+  assert.equal(await page.evaluate(() => window.__introEditor.getCurrentPageId()), 'page:one');
+  await page.click(pagesButton);
+  await page.click('[data-tool="maintimeline"]');
+  const scrollbar = await dragScrollbar('Scroll Main Timeline', true);
+  await page.waitForSelector(mainCard(extraSteps.at(-1).id));
+  await page.keyboard.press('Home');
+  await page.waitForSelector(`${scrollbar}[aria-valuenow="0"]`);
+  await page.click(audioSync);
+  await dragScrollbar('Scroll Audio Sync', true);
+  await page.click(audioSync);
+  const initialScrollOrder = longLesson.animationSteps.filter(step => step.id.startsWith('scroll-test-')).map(step => step.id);
+  const savedScrollOrder = (await save()).animationSteps.filter(step => step.id.startsWith('scroll-test-')).map(step => step.id);
+  assert.deepEqual(savedScrollOrder, initialScrollOrder, 'pen scrolling must leave timeline order intact');
+  await penDrag.detach();
+  console.log('Pen scrollbars passed for Pages, both timelines, and Toolbar Settings.');
 } finally {
   await browser.close();
 }

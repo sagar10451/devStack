@@ -1,3 +1,4 @@
+import PanelScrollArea from './PanelScrollArea';
 import { useCallback, useRef, useState, useEffect } from 'react';
 import { Plus, Trash2, Check, FileText } from 'lucide-react';
 import { playSuccessSound, celebrateAllComplete } from './celebration';
@@ -336,7 +337,8 @@ export default function SubTopicTracker({
         {/* Collapsible content — always visible when locked, toggleable when unlocked */}
         {(isLocked || !collapsed) && (
         <>
-        <div ref={listRef} className="flex-1 overflow-y-auto px-1 py-1 space-y-1">
+        <PanelScrollArea label="Scroll Sub Topics" viewportRef={listRef} showScrollbar={!deterministic && !isLocked}
+          layoutClassName="flex-1" className="min-w-0 flex-1 overflow-y-auto px-1 py-1 space-y-1">
           {labels.length === 0 && !isLocked && (
             <p className="text-[10px] text-slate-500 text-center py-4">Click + to add sub topics</p>
           )}
@@ -467,7 +469,7 @@ export default function SubTopicTracker({
               </div>
             );
           })}
-        </div>
+        </PanelScrollArea>
         {!isLocked && labels.length > 0 && !collapsed && (
           <div className="px-2 py-1.5 border-t border-[#1a1a2e] text-[9px] text-slate-600 text-center">
             Set page ranges for each sub topic
@@ -499,7 +501,8 @@ export default function SubTopicTracker({
           )}
         </div>
 
-        <div ref={listRef} className="p-2 space-y-1.5 max-h-[300px] overflow-y-auto">
+        <PanelScrollArea label="Scroll Sub Topics" viewportRef={listRef} showScrollbar={!deterministic && !isLocked}
+          className="min-w-0 flex-1 max-h-[300px] overflow-y-auto p-2 space-y-1.5">
           {labels.length === 0 && !isLocked && (
             <p className="text-[10px] text-slate-500 text-center py-2">Click + to add sub-topics</p>
           )}
@@ -591,7 +594,7 @@ export default function SubTopicTracker({
               </div>
             );
           })}
-        </div>
+        </PanelScrollArea>
       </div>
     </div>
   );

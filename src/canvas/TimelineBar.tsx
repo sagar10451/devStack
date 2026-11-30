@@ -1,3 +1,4 @@
+import PanelScrollArea from './PanelScrollArea';
 import { getSceneCamera, setSceneCamera } from './sceneLayout';
 /**
  * TimelineBar — horizontal bottom bar showing animation steps as a page-grouped timeline.
@@ -658,8 +659,8 @@ export default function TimelineBar({
 
       {/* Timeline track */}
       {!minimized && (
-      <div
-        ref={track.ref}
+      <PanelScrollArea horizontal label="Scroll Main Timeline"
+        viewportRef={track.ref}
         onScroll={track.updateWindow}
         className="relative flex items-stretch gap-0 py-2 overflow-x-auto"
         style={{ minHeight: 100, overscrollBehavior: 'contain', overflowAnchor: 'none', paddingInline: TIMELINE_TRACK_PADDING }}
@@ -1054,7 +1055,7 @@ export default function TimelineBar({
             <div aria-hidden className="shrink-0" style={{ width: track.after }} />
           </>
         )}
-      </div>
+      </PanelScrollArea>
       )}
       {/* Hidden audio file input */}
       <input ref={audioFileRef} type="file" accept="audio/*" onChange={handleAudioUpload} style={{ display: 'none' }} />

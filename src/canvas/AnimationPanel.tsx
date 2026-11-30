@@ -1,3 +1,4 @@
+import PanelScrollArea from './PanelScrollArea';
 import { getSceneCamera, setSceneCamera } from './sceneLayout';
 import {
   Plus, Trash2, ChevronUp, ChevronDown,
@@ -321,7 +322,7 @@ export default function AnimationPanel({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+      <PanelScrollArea label="Scroll Animation" layoutClassName="flex-1" className="min-w-0 flex-1 overflow-y-auto p-2 space-y-1.5">
         {steps.length === 0 ? (
           <div className="text-center py-8 px-4">
             <p className="text-xs text-slate-500">No animation steps yet.</p>
@@ -582,7 +583,7 @@ export default function AnimationPanel({
             );
           })
         )}
-      </div>
+      </PanelScrollArea>
       {/* Hidden audio file input */}
       <input
         ref={audioFileRef}

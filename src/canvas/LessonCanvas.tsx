@@ -1,9 +1,11 @@
+import PanelScrollArea from './PanelScrollArea';
 import { getIntroLogoEffectId, prepareIntroPage, introStepsForPage, rebaseIntroLabels } from './intro/createIntro';
 import { useIntroPlayback } from './intro/useIntroPlayback';
 import { INTRO_ELECTRIC_SECONDS, INTRO_NARRATION_DELAY_SECONDS, INTRO_SHEEN_VOLUME, withoutIntroBrandingSteps } from './intro/playback';
 import { useToolbarPreferences } from './useToolbarPreferences';
 import { isOverlayStep, isShapeVisibleAtStep } from './stepVisibility';
 import BrushStrokeInput from './BrushStrokeInput';
+import BrushSizePicker from './BrushSizePicker';
 import ScrollableToolbar from './ScrollableToolbar';
 import { LiveBrushHighlight } from './BrushHighlight';
 import { BRUSH_BW_LABEL, BRUSH_HIGHLIGHT_LABEL, BRUSH_HIGHLIGHT_SECONDS, getBrushGeometry, hasBlockingBrushOverlap, isBrushStep } from './brushMask';
@@ -6002,16 +6004,18 @@ export default function LessonCanvas({
                 ⚙️
               </button>
               {showToolsDropdown && (
-                <div className="fixed z-[9999] bg-[#101214] border border-[#2a2a4e] rounded-lg shadow-xl p-1.5 min-w-[160px] max-h-[350px] overflow-y-auto" style={{ top: 'auto', marginTop: 4 }} ref={(el) => { if (el) { const btn = el.parentElement?.querySelector('button'); if (btn) { const rect = btn.getBoundingClientRect(); el.style.top = (rect.bottom + 4) + 'px'; el.style.left = rect.left + 'px'; } } }} onClick={(e) => e.stopPropagation()}>
-                  <div className="text-[8px] text-slate-500 uppercase tracking-wider px-2 py-1 mb-0.5">Toggle tools</div>
-                  {!toolbarPreferencesReady && <p className="text-[10px] text-slate-400 px-2 py-1">Loading saved choices…</p>}
-                  {toolbarPreferencesError && <p role="alert" className="text-[10px] text-amber-300 px-2 py-1 max-w-[240px]">{toolbarPreferencesError}</p>}
-                  {TOOLBAR_TOOLS.map(tool => (
-                    <label key={tool.id} className="flex items-center gap-2 px-2 py-1 hover:bg-white/[0.04] rounded cursor-pointer">
-                      <input type="checkbox" disabled={!toolbarPreferencesReady} checked={!hiddenTools.has(tool.id)} onChange={() => toggleTool(tool.id)} className="w-2.5 h-2.5 accent-blue-500 cursor-pointer" />
-                      <span className={`text-[10px] ${hiddenTools.has(tool.id) ? 'text-slate-600 line-through' : 'text-slate-300'}`}>{tool.label}</span>
-                    </label>
-                  ))}
+                <div className="fixed z-[9999] bg-[#101214] border border-[#2a2a4e] rounded-lg shadow-xl p-1.5 min-w-[160px]" style={{ top: 'auto', marginTop: 4 }} ref={(el) => { if (el) { const btn = el.parentElement?.querySelector('button'); if (btn) { const rect = btn.getBoundingClientRect(); el.style.top = (rect.bottom + 4) + 'px'; el.style.left = rect.left + 'px'; } } }} onClick={(e) => e.stopPropagation()}>
+                  <PanelScrollArea label="Scroll Toolbar Settings" className="min-w-0 flex-1 max-h-[338px] overflow-y-auto">
+                    <div className="text-[8px] text-slate-500 uppercase tracking-wider px-2 py-1 mb-0.5">Toggle tools</div>
+                    {!toolbarPreferencesReady && <p className="text-[10px] text-slate-400 px-2 py-1">Loading saved choices…</p>}
+                    {toolbarPreferencesError && <p role="alert" className="text-[10px] text-amber-300 px-2 py-1 max-w-[240px]">{toolbarPreferencesError}</p>}
+                    {TOOLBAR_TOOLS.map(tool => (
+                      <label key={tool.id} className="flex items-center gap-2 px-2 py-1 hover:bg-white/[0.04] rounded cursor-pointer">
+                        <input type="checkbox" disabled={!toolbarPreferencesReady} checked={!hiddenTools.has(tool.id)} onChange={() => toggleTool(tool.id)} className="w-2.5 h-2.5 accent-blue-500 cursor-pointer" />
+                        <span className={`text-[10px] ${hiddenTools.has(tool.id) ? 'text-slate-600 line-through' : 'text-slate-300'}`}>{tool.label}</span>
+                      </label>
+                    ))}
+                  </PanelScrollArea>
                 </div>
               )}
             </div>
@@ -6603,14 +6607,7 @@ export default function LessonCanvas({
                     </button>
                   </div>
                 )}
-                {brushDrawing && (
-                  <label className="flex items-center gap-2 rounded-lg border border-blue-500/30 bg-[#101214] px-2 py-1.5 text-xs text-blue-200">
-                    <span>Size</span>
-                    <input type="range" aria-label="Brush size" min={4} max={80} step={1} value={brushDiameter}
-                      onChange={event => setBrushDiameter(event.currentTarget.valueAsNumber)} className="w-24 accent-blue-500" />
-                    <output className="w-7 text-right tabular-nums">{brushDiameter}</output>
-                  </label>
-                )}
+                {brushDrawing && <BrushSizePicker size={brushDiameter} onChange={setBrushDiameter} />}
                 {brushDrawing && brushMode === 'draw-highlight' && highlightPalette}
                 {(pendingRegions.length > 0 || brushMode === 'queue') && (
                   <button type="button" aria-pressed={brushMode === 'queue'} data-tool="queuebrush"

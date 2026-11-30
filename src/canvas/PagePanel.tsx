@@ -4,6 +4,7 @@
  * Lists all tldraw pages, allows create, delete, duplicate, rename, switch.
  */
 
+import PanelScrollArea from './PanelScrollArea';
 import { useState, useCallback, useEffect } from 'react';
 import { Plus, Trash2, Copy, FileText, ChevronUp, ChevronDown, Eye, EyeOff } from 'lucide-react';
 import { PageRecordType, type Editor } from 'tldraw';
@@ -168,7 +169,7 @@ export default function PagePanel({ editor, isLocked, onShowTopics, onPageCreate
       </div>
 
       {/* Page list */}
-      <div className="flex-1 overflow-y-auto p-2 space-y-1">
+      <PanelScrollArea label="Scroll Pages" layoutClassName="flex-1" className="min-w-0 flex-1 overflow-y-auto p-2 space-y-1">
         {pages.map((page, i) => (
           <div
             key={page.id}
@@ -272,7 +273,7 @@ export default function PagePanel({ editor, isLocked, onShowTopics, onPageCreate
             )}
           </div>
         ))}
-      </div>
+      </PanelScrollArea>
 
       {/* Footer */}
       <div className="px-2 py-1.5 border-t border-slate-700/30 text-[9px] text-slate-600 text-center">

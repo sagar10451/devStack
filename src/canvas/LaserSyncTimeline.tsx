@@ -7,6 +7,7 @@
  * Default gap between cards: 3 seconds.
  */
 
+import PanelScrollArea from './PanelScrollArea';
 import { useCallback, useRef, useState, useMemo, useEffect } from 'react';
 import { Play, Pause, Trash2, ChevronDown, Minus, Plus, Upload } from 'lucide-react';
 import type { LaserStroke } from './types';
@@ -466,7 +467,7 @@ export default function LaserSyncTimeline({
 
       {/* ─── Cards track ────────────────────────────────────────────────── */}
       {!minimized && (
-        <div className="flex items-stretch gap-0 px-3 py-3 overflow-x-auto" style={{ minHeight: 140, overscrollBehavior: 'contain' }}>
+        <PanelScrollArea horizontal label="Scroll Laser Sync" className="flex items-stretch gap-0 px-3 py-3 overflow-x-auto" style={{ minHeight: 140, overscrollBehavior: 'contain' }}>
           {totalStrokes === 0 ? (
             <div className="flex-1 flex items-center justify-center">
               <p className="text-[11px] text-slate-600">No laser strokes recorded yet. Present in Rough mode and draw with the laser tool.</p>
@@ -566,7 +567,7 @@ export default function LaserSyncTimeline({
               })}
             </>
           )}
-        </div>
+        </PanelScrollArea>
       )}
 
       <input ref={fileInputRef} type="file" accept="audio/*" onChange={handleFileSelect} style={{ display: 'none' }} />

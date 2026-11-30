@@ -5,6 +5,7 @@
  * Topic/subtitle cards: 3s default if animate mode, 0s if preload.
  */
 
+import PanelScrollArea from './PanelScrollArea';
 import { useCallback, useRef, useState, useMemo, useEffect } from 'react';
 import { Play, Pause, Upload, Trash2, ChevronDown, Minus, Plus } from 'lucide-react';
 import type { AnimationStep } from './types';
@@ -393,7 +394,7 @@ export default function GlobalAudioTimeline({
 
       {/* ─── Cards track ────────────────────────────────────────────────── */}
       {!minimized && (
-        <div ref={track.ref} onScroll={track.updateWindow} className="flex items-stretch gap-0 py-3 overflow-x-auto" style={{ minHeight: 140, overscrollBehavior: 'contain', overflowAnchor: 'none', paddingInline: TIMELINE_TRACK_PADDING }}>
+        <PanelScrollArea horizontal label="Scroll Audio Sync" viewportRef={track.ref} onScroll={track.updateWindow} className="flex items-stretch gap-0 py-3 overflow-x-auto" style={{ minHeight: 140, overscrollBehavior: 'contain', overflowAnchor: 'none', paddingInline: TIMELINE_TRACK_PADDING }}>
           {unifiedSteps.length === 0 ? (
             <div className="flex-1 flex items-center justify-center">
               <p className="text-[11px] text-slate-600">No steps or topics/subtitles</p>
@@ -590,7 +591,7 @@ export default function GlobalAudioTimeline({
               <div aria-hidden className="shrink-0" style={{ width: track.after }} />
             </>
           )}
-        </div>
+        </PanelScrollArea>
       )}
 
       <input ref={fileInputRef} type="file" accept="audio/*" onChange={handleFileSelect} style={{ display: 'none' }} />
