@@ -4,7 +4,7 @@ import { useRegionElapsed, type createRegionPlaybackClock } from './regionPlayba
 import type { BrushStroke } from './types';
 
 const BrushHighlight = memo(function BrushHighlight({
-  brush, color, left, top, width, height, elapsed, className, regionId, stepId, zIndex = 20,
+  brush, color, left, top, width, height, elapsed, noSwipe, className, regionId, stepId, zIndex = 20,
 }: {
   brush: BrushStroke;
   color: string;
@@ -13,14 +13,16 @@ const BrushHighlight = memo(function BrushHighlight({
   width: number;
   height: number;
   elapsed: number;
+  noSwipe?: boolean;
   className?: string;
   regionId?: string;
   stepId?: string;
   zIndex?: number;
 }) {
   if (elapsed < 0) return null;
-  const { bounds } = getBrushGeometry(brush);
-  const outline = getBrushHighlightPath(brush, elapsed / BRUSH_HIGHLIGHT_SECONDS);
+  const geometry = getBrushGeometry(brush);
+  const { bounds } = geometry;
+  const outline = noSwipe ? geometry.outline : getBrushHighlightPath(brush, elapsed / BRUSH_HIGHLIGHT_SECONDS);
   if (!outline) return null;
   const w = bounds.right - bounds.left;
   const h = bounds.bottom - bounds.top;

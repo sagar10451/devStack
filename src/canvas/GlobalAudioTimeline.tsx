@@ -14,7 +14,7 @@ import type { DiagramData } from './diagram/diagramTypes';
 import { getShapeIcon } from './TimelineBar';
 import { TIMELINE_CARD_WIDTH, TIMELINE_SEPARATOR_WIDTH, TIMELINE_TRACK_PADDING, useTimelineWindow, type TimelineRevealRequest } from './useTimelineWindow';
 import { isOverlayStep } from './stepVisibility';
-import { AUTO_GAP, DEFAULT_DURATION } from './audioTimingUtils';
+import { AUDIO_SYNC_GAPS, AUTO_GAP, DEFAULT_DURATION, SYNC_TIME_STEP } from './audioTimingUtils';
 import { INTRO_CHAPTER_LABEL } from './intro/playback';
 import { getAudioSyncPageLabel } from './audioSyncCanvas';
 import { TimelineCardMoveButton, TimelineCardMoveMenu } from './TimelineCardMove';
@@ -45,6 +45,8 @@ interface GlobalAudioTimelineProps {
   hiddenShapeIds?: ReadonlySet<string>;
   audioDurations: Record<string, number>;
   onDurationsChange: (durations: Record<string, number>) => void;
+  gap: number;
+  onGapChange: (seconds: number) => void;
   audioFileUrl: string | null;
   onAudioFileChange: (file: File | null) => void;
   isPlaying: boolean;
@@ -53,6 +55,7 @@ interface GlobalAudioTimelineProps {
   duration: number;
   onSeek: (time: number) => void;
   editor: Editor | null;
+  includeIntro: boolean;
   diagramData?: DiagramData;
   selectedShapeIds: string[];
   selectedCardId: string | null;
@@ -77,11 +80,11 @@ function formatMMSSss(totalSeconds: number): string {
 }
 
 function formatShort(seconds: number): string {
-  if (seconds < 0) return '0:00.0';
-  const m = Math.floor(seconds / 60);
-  const s = Math.floor(seconds % 60);
-  const d = Math.round((seconds % 1) * 10);
-  return `${m}:${s.toString().padStart(2, '0')}.${d}`;
+  const centiseconds = Math.round(Math.max(0, seconds) * 100);
+  const m = Math.floor(centiseconds / 6000);
+  const s = Math.floor(centiseconds / 100) % 60;
+  const fraction = centiseconds % 100;
+  return `${m}:${String(s).padStart(2, '0')}.${String(fraction).padStart(2, '0')}`;
 }
 
 export default function GlobalAudioTimeline({
@@ -92,6 +95,8 @@ export default function GlobalAudioTimeline({
   hiddenShapeIds,
   audioDurations,
   onDurationsChange,
+  gap,
+  onGapChange,
   audioFileUrl,
   onAudioFileChange,
   isPlaying,
@@ -100,6 +105,7 @@ export default function GlobalAudioTimeline({
   duration,
   onSeek: _onSeek,
   editor,
+  includeIntro,
   diagramData,
   selectedShapeIds,
   selectedCardId,
@@ -119,7 +125,8 @@ export default function GlobalAudioTimeline({
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
   const [moveMenuStepId, setMoveMenuStepId] = useState<string | null>(null);
 
-  const pages = editor?.getPages() ?? noPages;
+  const editorPages = editor?.getPages() ?? noPages;
+  const pages = useMemo(() => includeIntro ? editorPages : editorPages.filter(page => !page.meta.introPage), [editorPages, includeIntro]);
   const pageIds = useMemo(() => pages.map(p => p.id as string), [pages]);
 
   // ─── Build unified step list ────────────────────────────────────────────
@@ -226,7 +233,7 @@ export default function GlobalAudioTimeline({
   const adjustStartOffset = useCallback((id: string, delta: number) => {
     const key = `__start_${id}`;
     const current = audioDurations[key] ?? 0;
-    onDurationsChange({ ...audioDurations, [key]: Math.max(0, Math.round((current + delta) * 10) / 10) });
+    onDurationsChange({ ...audioDurations, [key]: Math.max(0, Math.round((current + delta) * 1000) / 1000) });
   }, [audioDurations, onDurationsChange]);
 
   // Adjust a card's start time — cascades backward to adjust previous non-merged card's duration
@@ -249,14 +256,14 @@ export default function GlobalAudioTimeline({
       return;
     }
     const prevDur = audioDurations[prevUs.id] ?? (prevUs.isPreloaded ? 0 : DEFAULT_DURATION);
-    const newPrevDur = Math.max(0, Math.round((prevDur + delta) * 10) / 10);
+    const newPrevDur = Math.max(0, Math.round((prevDur + delta) * 1000) / 1000);
     onDurationsChange({ ...audioDurations, [prevUs.id]: newPrevDur });
   }, [audioDurations, onDurationsChange, unifiedSteps, adjustStartOffset]);
 
   // Adjust a card's end (duration) — cascades forward to adjust next card's start
   const adjustCardEnd = useCallback((id: string, delta: number, isPreloaded: boolean) => {
     const current = audioDurations[id] ?? (isPreloaded ? 0 : DEFAULT_DURATION);
-    const newDur = Math.max(0, Math.round((current + delta) * 10) / 10);
+    const newDur = Math.max(0, Math.round((current + delta) * 1000) / 1000);
     onDurationsChange({ ...audioDurations, [id]: newDur });
   }, [audioDurations, onDurationsChange]);
 
@@ -361,6 +368,16 @@ export default function GlobalAudioTimeline({
           {duration > 0 && <span className="text-[10px] text-slate-600">· {formatShort(duration)}</span>}
         </div>
         <div className="flex items-center gap-1.5">
+          <label onMouseDown={event => event.stopPropagation()} className="flex shrink-0 items-center gap-1 rounded border border-[#2a2a4e] px-1.5 py-0.5 text-[10px] text-slate-300">
+            Gap
+            <select value={gap} onChange={event => onGapChange(Number(event.target.value))}
+              title="Silent hold after narration ends"
+              className="rounded bg-[#10101c] px-1 py-0.5 text-slate-200">
+              {AUDIO_SYNC_GAPS.map(seconds => (
+                <option key={seconds} value={seconds}>{seconds === 0 ? 'Off' : `${seconds} sec`}</option>
+              ))}
+            </select>
+          </label>
           {!audioFileUrl ? (
             <button onClick={() => fileInputRef.current?.click()} className="flex items-center gap-1 text-[9px] text-blue-400 hover:text-blue-300 px-2 py-0.5 rounded border border-blue-500/20 hover:bg-blue-500/10">
               <Upload className="w-3 h-3" /> Upload Audio
@@ -536,16 +553,16 @@ export default function GlobalAudioTimeline({
                           {/* Start time — all cards adjustable */}
                           <div className="flex items-center gap-1">
                             <span className="text-[7px] text-slate-600 w-7">Start</span>
-                            <button onClick={(e) => { e.stopPropagation(); adjustCardStart(us.id, -0.5, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Minus className="w-2 h-2" /></button>
+                            <button type="button" aria-label="Decrease start by 250 ms" onClick={(e) => { e.stopPropagation(); adjustCardStart(us.id, -SYNC_TIME_STEP, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Minus className="w-2 h-2" /></button>
                             <span className="text-[8px] font-mono text-cyan-300 min-w-[40px] text-center">{formatShort(stepStart)}</span>
-                            <button onClick={(e) => { e.stopPropagation(); adjustCardStart(us.id, 0.5, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Plus className="w-2 h-2" /></button>
+                            <button type="button" aria-label="Increase start by 250 ms" onClick={(e) => { e.stopPropagation(); adjustCardStart(us.id, SYNC_TIME_STEP, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Plus className="w-2 h-2" /></button>
                           </div>
                           {/* Animate end time */}
                           <div className="flex items-center gap-1">
                             <span className="text-[7px] text-slate-600 w-7">End</span>
-                            <button onClick={(e) => { e.stopPropagation(); adjustCardEnd(us.id, -0.5, us.isPreloaded); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Minus className="w-2 h-2" /></button>
+                            <button type="button" aria-label="Decrease end by 250 ms" onClick={(e) => { e.stopPropagation(); adjustCardEnd(us.id, -SYNC_TIME_STEP, us.isPreloaded); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Minus className="w-2 h-2" /></button>
                             <span className={`text-[8px] font-mono min-w-[40px] text-center ${stepDuration === 0 ? 'text-slate-600' : 'text-amber-300'}`}>{formatShort(stepStart + stepDuration)}</span>
-                            <button onClick={(e) => { e.stopPropagation(); adjustCardEnd(us.id, 0.5, us.isPreloaded); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Plus className="w-2 h-2" /></button>
+                            <button type="button" aria-label="Increase end by 250 ms" onClick={(e) => { e.stopPropagation(); adjustCardEnd(us.id, SYNC_TIME_STEP, us.isPreloaded); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Plus className="w-2 h-2" /></button>
                           </div>
                             </>
                           )}

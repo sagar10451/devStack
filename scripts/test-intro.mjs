@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import puppeteer from 'puppeteer-core';
+import { getBrushGeometry } from '../src/canvas/brushMask.ts';
 
 const base = process.env.VIDEO_TEST_URL || 'http://127.0.0.1:5173';
 const directory = await mkdtemp(join(tmpdir(), 'devstack-intro-test-'));
 const fixture = join(directory, 'lesson.json');
 execFileSync(process.execPath, ['scripts/create-video-fixture.mjs', fixture], { stdio: 'inherit' });
 const payload = JSON.parse(await readFile(fixture, 'utf8'));
+payload.lesson.includeIntro = true;
 const narration = join(directory, 'narration.wav');
 execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=12:sample_rate=48000', narration]);
 const narrationBytes = await readFile(narration);
@@ -23,7 +25,7 @@ payload.lesson.animationSteps.splice(payload.lesson.animationSteps.findIndex(ste
 });
 payload.lesson.highlightRegions = [...(payload.lesson.highlightRegions ?? []), {
   id: firstHighlightId, stepId: firstHighlightId, type: 'highlight', pageId: 'page:one', imageShapeId: 'shape:red', color: '#ffeb00',
-  x: 0, y: 0, w: 1, h: 1, soundEnabled: true, path: [{ x: .1, y: .2 }, { x: .4, y: .2 }, { x: .4, y: .24 }, { x: .1, y: .24 }],
+  x: 0, y: 0, w: 1, h: 1, soundEnabled: true, noSwipe: true, path: [{ x: .1, y: .2 }, { x: .4, y: .2 }, { x: .4, y: .24 }, { x: .1, y: .24 }],
   brush: { points: [{ x: .12, y: .22 }, { x: .38, y: .22 }], radiusX: .01, radiusY: .02 },
 }];
 const browser = await puppeteer.launch({ executablePath: process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, defaultViewport: { width: 1600, height: 1000 } });
@@ -34,9 +36,13 @@ try {
     window.__narrationStarts = [];
     window.__sheenStarts = [];
     window.__highlightSounds = 0;
+    window.__chapterSounds = 0;
     const play = HTMLMediaElement.prototype.play;
     HTMLMediaElement.prototype.play = function () {
-      if (this.src.endsWith('/sounds/highlight_line.mp3')) window.__highlightSounds++;
+      if (this.src.endsWith('/sounds/highlight_line.mp3')) {
+        window.__highlightSounds++;
+        if (this.volume === .2) window.__chapterSounds++;
+      }
       if (this.src.endsWith('/sounds/intro-sheen.wav')) window.__sheenStarts.push(performance.now());
       if (this.src.startsWith('blob:')) {
         window.__narrationStarts.push({ time: this.currentTime, startedAt: performance.now() });
@@ -111,17 +117,43 @@ try {
   await page.evaluate(() => window.__introEditor.createShapes([{ id: 'shape:intro-png-test', type: 'image', x: 260, y: 500, props: { assetId: 'asset:red', w: 300, h: 168.75 } }]));
   await new Promise(resolve => setTimeout(resolve, 500));
   await page.click('[data-tool="audiosync"]');
+  const gap = '[aria-label="Audio Sync timeline"] select[title="Silent hold after narration ends"]';
+  await page.waitForSelector(gap);
+  assert.deepEqual(await page.$eval(gap, select => Array.from(select.options, option => Number(option.value))),
+    [0, .5, 1, 1.5, 2, 2.5, 3]);
+  await page.select(gap, '1');
   await page.waitForFunction(() => [...document.querySelectorAll('span')].some(span => span.textContent === 'Chapter · Highlight'));
   await page.evaluate(() => {
     const label = [...document.querySelectorAll('span')].find(span => span.textContent === 'Chapter · Highlight');
     if (label.parentElement.firstElementChild.textContent !== '01') throw new Error('Chapter · Highlight must be the first Audio Sync card');
     const card = label.parentElement.parentElement;
     const start = [...card.querySelectorAll('span')].find(span => span.textContent === 'Start');
-    start.parentElement.lastElementChild.click();
+    start.parentElement.querySelector('[aria-label="Increase start by 250 ms"]').click();
   });
+  const chapterCard = await page.evaluate(() => {
+    const label = [...document.querySelectorAll('span')].find(span => span.textContent === 'Chapter · Highlight');
+    return label.closest('[data-audio-sync-card]').dataset.audioSyncCard;
+  });
+  const card = `[data-audio-sync-card="${chapterCard}"]`;
+  const timingButton = (direction, endpoint) => `${card} [aria-label="${direction} ${endpoint} by 250 ms"]`;
+  const readTime = endpoint => page.$eval(timingButton('Decrease', endpoint), button => {
+    const [minutes, seconds] = button.nextElementSibling.textContent.split(':').map(Number);
+    return minutes * 60 + seconds;
+  });
+  assert.equal(await readTime('start'), .25);
+  await page.click(timingButton('Decrease', 'start'));
+  assert.equal(await readTime('start'), 0);
+  await page.click(timingButton('Increase', 'start'));
+  await page.click(timingButton('Increase', 'start'));
+  const originalEnd = await readTime('end');
+  await page.click(timingButton('Increase', 'end'));
+  assert.equal(await readTime('end'), originalEnd + .25);
+  await page.click(timingButton('Decrease', 'end'));
+  assert.equal(await readTime('end'), originalEnd);
   await page.click('[data-tool="save"]');
   for (let i = 0; i < 50 && !saved?.animationSteps.some(step => step.shapeIds.includes('shape:intro-png-test')); i++) await new Promise(resolve => setTimeout(resolve, 100));
   assert.ok(saved, 'the intro must save with the lesson');
+  assert.equal(saved.audioSyncGap, 1);
   const introSteps = saved.animationSteps.filter(step => step.pageId === introPage);
   assert.equal(introSteps.length, 2, 'only the chapter highlight and PNG are timeline steps');
   assert.equal(introSteps[0].introEffect, 'chapter');
@@ -139,10 +171,12 @@ try {
   catch (error) { console.log(await page.evaluate(() => ({ logo: document.querySelector('[data-intro-logo]')?.outerHTML.slice(0, 300), counter: document.querySelector('[data-tool="nextstep"]')?.parentElement.textContent }))); throw error; }
   await page.screenshot({ path: join(directory, 'intro-electricity.png') });
   assert.equal(await page.$('[data-intro-highlight]'), null, 'chapter highlight waits for its own step');
+  assert.equal(await page.evaluate(() => window.__chapterSounds), 0, 'the first arrow plays only the sheen');
   assert.equal(await page.$eval('[data-intro-chapter] > div', element => getComputedStyle(element).clipPath), 'none', 'chapter text stays visible before its highlight');
   await page.waitForSelector('[data-intro-electricity]', { hidden: true });
   await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
   await page.waitForFunction(() => Number(document.querySelector('[data-intro-highlight]')?.dataset.progress) === 1);
+  assert.equal(await page.evaluate(() => window.__chapterSounds), 1, 'manual chapter reveal plays once');
   await page.evaluate(pageId => {
     const editor = window.__introEditor;
     const setCamera = editor.setCamera;
@@ -169,6 +203,7 @@ try {
   await page.waitForFunction(() => document.querySelector('[data-intro-highlight]'));
   assert.ok(await page.evaluate(() => window.__narration.currentTime >= .5), 'chapter highlight waits for its narration offset');
   await page.waitForFunction(() => Number(document.querySelector('[data-intro-highlight]')?.dataset.progress) === 1, { timeout: 10000 });
+  assert.equal(await page.evaluate(() => window.__chapterSounds), 2, 'Quick Play plays the chapter cue once at its saved timing');
   assert.ok(await page.evaluate(() => document.fullscreenElement !== null || document.documentElement.classList.contains('presenting-mode')), 'Quick Play must run the intro in presentation');
   await page.waitForSelector('[data-shape-id="shape:red"] img', { visible: true, timeout: 12000 });
   const imageFrames = await page.evaluate(async () => {
@@ -192,7 +227,11 @@ try {
     assert.ok(['x', 'y', 'width'].every(key => Math.abs(frame[key] - imageFrames.frames[0][key]) < .5), 'the first visible image must stay still');
   }
   const soundsBefore = await page.evaluate(() => window.__highlightSounds);
-  await page.waitForSelector(`[data-region-id="${firstHighlightId}"]`, { visible: true, timeout: 10000 });
+  const highlightSelector = `[data-region-id="${firstHighlightId}"] path`;
+  assert.equal(await page.$(highlightSelector), null, 'No Swipe waits for its narration cue');
+  await page.waitForSelector(highlightSelector, { visible: true, timeout: 10000 });
+  const brush = payload.lesson.highlightRegions.find(region => region.id === firstHighlightId).brush;
+  assert.equal(await page.$eval(highlightSelector, path => path.getAttribute('d')), getBrushGeometry(brush).outline);
   const yDuringHighlight = await page.$eval('[data-shape-id="shape:red"] img', async image => {
     const positions = [];
     for (let i = 0; i < 12; i++) {
@@ -204,6 +243,22 @@ try {
   assert.ok(yDuringHighlight.every(y => Math.abs(y - imageFrames.frames[0].y) < .5),
     `The image must stay still when its first highlight starts. Before: ${imageFrames.frames[0].y}. During: ${yDuringHighlight.join(', ')}.`);
   assert.equal(await page.evaluate(() => window.__highlightSounds), soundsBefore + 1, 'an enabled Brush Highlight plays its sound once');
+  await page.evaluate(() => {
+    const probe = document.createElement('i');
+    document.querySelector('#canvas-export-area').append(probe);
+    window.__gapProbe = probe.animate([{ opacity: .1 }, { opacity: .4 }], { duration: 1000, iterations: Infinity });
+    window.__narration.currentTime = window.__narration.duration - .15;
+  });
+  await page.waitForFunction(() => window.__narration.ended && window.__gapProbe.playState === 'paused');
+  const holding = () => page.evaluate(() => ({
+    pageId: window.__introEditor.getCurrentPageId(), frameTime: window.__gapProbe.currentTime,
+  }));
+  const finalFrame = await holding();
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.deepEqual(await holding(), finalFrame, 'the narration gap holds the page and freezes its animations');
+  await page.waitForFunction(() => window.__gapProbe.playState === 'running');
+  assert.equal(await page.evaluate(() => window.__chapterSounds), 2, 'the chapter cue stays silent when manual control returns after the gap');
   assert.deepEqual(errors, []);
 
   const reordered = structuredClone(saved);
@@ -229,16 +284,43 @@ try {
     return { x: card.x, width: card.props.w };
   }, chapter.id), { x: 80, width: 1440 }, 'old default chapter cards widen on reopen');
 
+  const introToggle = '[role="switch"]';
+  await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
+  await page.waitForSelector(`${introToggle}[aria-checked="true"]`);
+  await page.click(introToggle);
+  await page.waitForSelector(`${introToggle}[aria-checked="false"]`);
+  await page.click('[data-tool="audiosync"]');
+  await page.waitForSelector('[aria-label="Audio Sync timeline"]');
+  assert.equal(await page.$eval('[aria-label="Audio Sync timeline"]', element => element.textContent.includes('Chapter · Highlight')), false);
+  await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Unlocked').click());
+  await page.waitForFunction(id => window.__introEditor.getCurrentPageId() === id, {}, first.pages[1].id);
+  const stepCounter = '[data-tool="nextstep"]';
+  await page.waitForSelector(stepCounter);
+  const beforeAdvance = await page.$eval(stepCounter, button => button.previousElementSibling.textContent);
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+  await page.waitForFunction((selector, before) =>
+    document.querySelector(selector)?.previousElementSibling.textContent !== before, {}, stepCounter, beforeAdvance);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.evaluate(() => window.__chapterSounds), 0, 'the hidden intro stays silent on manual advance');
+  await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
+  await page.click(introToggle);
+  await page.waitForSelector('[data-intro-logo]');
+  assert.equal(await page.evaluate(id => window.__introEditor.getShape(id).props.text, chapter.id), 'The Rise of Nationalism in Europe');
+
   await page.goto(`${base}/__intro-test`, { waitUntil: 'domcontentloaded' });
   await page.evaluate(async () => {
     const { mountLesson } = await import('/scripts/intro-test-harness.tsx');
     mountLesson(null);
   });
+  await page.waitForFunction(() => window.__introEditor.getIsReadonly());
+  assert.equal(await page.evaluate(() => window.__introEditor.getPages().some(page => page.meta.introPage)), false);
+  await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
+  await page.waitForSelector(`${introToggle}[aria-checked="false"]`);
+  await page.click(introToggle);
   await page.waitForSelector('[data-intro-logo]');
   const freshPages = await page.evaluate(() => window.__introEditor.getPages());
   assert.deepEqual(freshPages.map(p => p.name), ['Intro', 'Page 2']);
-  await page.waitForFunction(() => window.__introEditor.getIsReadonly());
-  await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
+  await page.click(introToggle);
   await page.waitForFunction(id => window.__introEditor.getCurrentPageId() === id, {}, freshPages[1].id);
   assert.equal(await page.evaluate(() => window.__introEditor.getCurrentPageShapeIds().size), 0);
   await page.click('button[aria-controls="lesson-pages"]');
@@ -247,10 +329,11 @@ try {
     const editor = window.__introEditor;
     return editor.getPages().length === 3 && editor.getCurrentPage().name === 'Page 3';
   });
-  console.log('Intro UI checks passed: automatic setup, existing content, Page 2 editing, editable title, PNG registration, reopening, manual effects and Quick Play.');
+  console.log('Intro UI checks passed: default off, enabling, skipping, restoring, existing content, editable title, PNG registration, reopening, manual effects and Quick Play.');
 } finally { await browser.close(); }
 
 const introPage = Object.values(saved.snapshot.document.store).find(record => record.typeName === 'page' && record.meta?.introPage).id;
+delete saved.audioSyncGap;
 saved.excludedPages = Object.values(saved.snapshot.document.store).filter(record => record.typeName === 'page' && record.id !== introPage).map(record => record.id);
 const introSteps = saved.animationSteps.filter(step => step.pageId === introPage);
 const chapterStep = introSteps.find(step => step.introEffect === 'chapter');

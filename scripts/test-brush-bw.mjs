@@ -13,6 +13,7 @@ execFileSync(process.execPath, ['scripts/create-video-fixture.mjs', fixture]);
 const payload = JSON.parse(await readFile(fixture, 'utf8'));
 const narration = await readFile(join(directory, 'fixture-tone.wav'));
 const { lesson } = payload;
+lesson.includeIntro = true;
 lesson.globalAudioFile = 'brush-fixture.wav';
 for (const step of lesson.animationSteps) delete step.audio;
 const freeS = {
@@ -67,13 +68,17 @@ try {
     }
   });
   await page.setRequestInterception(true);
+  let toolbarChoices = [];
   page.on('request', request => {
     const { pathname } = new URL(request.url());
     if (pathname.endsWith('/snapshot') && renderPayload) {
       void request.respond({ contentType: 'application/json', body: JSON.stringify({ payload: renderPayload, audioDuration: 0 }) });
     } else if (pathname === '/__load-audio') {
       void request.respond({ contentType: 'audio/wav', body: narration });
-    } else if (request.method() !== 'GET' || pathname === '/__toolbar-preferences') {
+    } else if (pathname === '/__toolbar-preferences') {
+      if (request.method() === 'POST') toolbarChoices = JSON.parse(request.postData()).hiddenTools;
+      void request.respond({ contentType: 'application/json', body: JSON.stringify({ success: true, hiddenTools: toolbarChoices }) });
+    } else if (request.method() !== 'GET') {
       if (pathname === '/__save-canvas') saved = JSON.parse(request.postData()).data;
       void request.respond({ contentType: 'application/json', body: '{"success":true,"hiddenTools":[]}' });
     } else void request.continue();
@@ -128,7 +133,29 @@ try {
   await mount(lesson);
   await clickLock('Locked');
   await page.waitForSelector('[data-shape-id="shape:red"] img', { visible: true });
+  const toolbarSettings = 'button[title="Show/hide toolbar buttons"]';
+  const optInToolbarControls = ['sceneguide', 'fitimage', 'resetzoom'];
+  for (const id of optInToolbarControls) assert.equal(await page.$(`[data-tool="${id}"]`), null);
+  await page.click(toolbarSettings);
+  for (const id of optInToolbarControls) {
+    await page.locator(`input[type="checkbox"][value="${id}"]:enabled:not(:checked)`).click();
+  }
+  await page.click(toolbarSettings);
+  for (const id of optInToolbarControls) await page.waitForSelector(`[aria-label="Canvas toolbar"] [data-tool="${id}"]`);
+  await page.waitForSelector('[data-tool="fitimage"]:disabled[title="Select an image to fit it to the guide"]');
   await page.click('[data-tool="brushhighlight"]');
+  const brushControls = '[aria-label="Canvas toolbar"] [aria-label="Brush Highlight controls"]';
+  for (const control of ['[aria-label="Brush size"]', '[data-tool="highlightcolors"]', '[aria-label="Stroke history"]']) {
+    await page.waitForSelector(`${brushControls} ${control}`, { visible: true });
+  }
+  await page.waitForFunction(selector => {
+    const controls = document.querySelector(selector);
+    const toolbar = controls?.closest('[aria-label="Canvas toolbar"]');
+    if (!toolbar || !controls) return false;
+    const viewport = toolbar.getBoundingClientRect();
+    const group = controls.getBoundingClientRect();
+    return toolbar.scrollLeft > 0 && group.left >= viewport.left - 1 && group.right <= viewport.right + 1;
+  }, {}, brushControls);
   const undo = '[aria-label="Undo stroke"]';
   const redo = '[aria-label="Redo stroke"]';
   await page.waitForSelector(`${undo}:disabled`);
@@ -207,7 +234,8 @@ try {
   assert.deepEqual(queuedDrawings.animationSteps.slice(pageEnd - queueSequence.length, pageEnd + 1).map(step => step.id),
     [freeS.stepId, ...stepSequence], 'queue clicks set the order at the end of the current page');
   assert.equal(queuedDrawings.animationSteps[pageEnd + 1].pageId, 'page:two');
-  const soundSwitch = 'input[role="switch"]';
+  const soundSwitch = 'input[role="switch"][name="soundEnabled"]';
+  const noSwipeSwitch = 'input[role="switch"][name="noSwipe"]';
   const selectStroke = async id => {
     const target = `[data-queue-edit="${id}"]`;
     await page.$eval(target, path => path.dispatchEvent(new MouseEvent('click', { bubbles: true })));
@@ -218,10 +246,21 @@ try {
   for (const [index, region] of strokeDrafts.entries()) {
     assert.equal(await selectStroke(region.id), index > 0, 'each stroke type starts with its own sound default');
     await page.click(soundSwitch);
+    if (index === 0) {
+      assert.equal(await page.$eval(noSwipeSwitch, control => control.checked), false);
+      for (const checked of [true, false, true]) {
+        await page.click(noSwipeSwitch);
+        assert.equal(await page.$eval(noSwipeSwitch, control => control.checked), checked);
+      }
+    } else {
+      assert.equal(await page.$(noSwipeSwitch), null, 'No Swipe is specific to Brush Highlight');
+    }
   }
   const syncLesson = await save();
   const drawn = syncLesson.highlightRegions.filter(region => region.id !== freeS.id);
   assert.deepEqual(drawn.map(region => region.soundEnabled), [true, false, false]);
+  assert.deepEqual(drawn.map(region => region.noSwipe), [true, undefined, undefined]);
+  const staticHighlightLesson = structuredClone(syncLesson);
   const movedMask = { ...drawn[2], id: 'moved-mask', stepId: 'moved-mask-step', pageId: 'page:two' };
   syncLesson.highlightRegions.push(movedMask);
   const arrow = { id: 'sync-arrow', stepId: 'sync-arrow-step', pageId: 'page:one', x: 700, y: 300, rotation: 0, keepDuration: 2 };
@@ -236,6 +275,7 @@ try {
   await page.click('[data-tool="editbrush"]');
   for (const [index, region] of drawn.entries()) {
     assert.equal(await selectStroke(region.id), index === 0, 'sound overrides survive saving and reopening');
+    if (index === 0) assert.equal(await page.$eval(noSwipeSwitch, control => control.checked), true, 'No Swipe survives saving and reopening');
   }
   await page.click('[data-tool="editbrush"]');
   console.log('Per-stroke sound defaults, edits, and saved overrides passed.');
@@ -559,12 +599,68 @@ try {
   await waitCount(1);
   await page.locator('aside[role="alert"] button').filter(button => button.textContent?.trim() === 'Page 3 · 1').click();
   await page.waitForSelector('[data-shape-id="shape:green"] img', { visible: true });
+  const greenImage = () => page.evaluate(() => {
+    const editor = window.__introEditor;
+    const { x, y, props: { w, h } } = editor.getShape('shape:green');
+    return { x, y, w, h, selected: editor.getSelectedShapeIds() };
+  });
+  const originalGreen = await greenImage();
+  const queuePen = await page.createCDPSession();
+  const missStroke = async () => {
+    const start = await point('shape:green', .63, .7);
+    const end = await point('shape:green', .78, .8);
+    for (const destination of [start, end]) {
+      await queuePen.send('Input.dispatchMouseEvent', { ...start, type: 'mousePressed', button: 'left', buttons: 1, clickCount: 1, pointerType: 'pen' });
+      if (destination === end) await queuePen.send('Input.dispatchMouseEvent', { ...end, type: 'mouseMoved', buttons: 1, pointerType: 'pen' });
+      await queuePen.send('Input.dispatchMouseEvent', { ...destination, type: 'mouseReleased', button: 'left', clickCount: 1, pointerType: 'pen' });
+    }
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+    assert.deepEqual(await greenImage(), originalGreen, 'Queue mode must prevent selecting or dragging the image');
+  };
+  await missStroke();
+  await waitCount(1);
   await queueAt(c, 'shape:green');
   await waitCount(0);
+  await missStroke();
+  await queuePen.detach();
   const queued = await save();
   assert.deepEqual(stepIds(queued), [b.stepId, a.stepId, c.stepId]);
   assert.equal(queued.animationSteps[queued.animationSteps.findIndex(step => step.id === b.stepId) - 1].id, freeS.stepId);
   assert.deepEqual(videoPreflight(queued), []);
+  const queueUndo = '[aria-label="Undo queued stroke"]';
+  await page.click(queueUndo);
+  await waitCount(1);
+  await page.waitForSelector(`[data-brush-pending="${c.id}"]`);
+  await page.click(queueUndo);
+  await waitCount(2);
+  const undone = await save();
+  assert.deepEqual(undone.animationSteps, queued.animationSteps.filter(step => step.id !== a.stepId && step.id !== c.stepId));
+  assert.deepEqual(undone.highlightRegions, queued.highlightRegions);
+  assert.deepEqual(undone.globalAudioDurations, queued.globalAudioDurations);
+  await goTo('page:one', 'shape:red');
+  await queueAt(a, 'shape:red');
+  await goTo('page:two', 'shape:green');
+  await queueAt(c, 'shape:green');
+  await waitCount(0);
+  assert.deepEqual(stepIds(await save()), [b.stepId, a.stepId, c.stepId]);
+  console.log('Repeated queue undo restored pending strokes across pages and preserved other cards and audio settings.');
+
+  await page.click(queueButton);
+  await page.evaluate(() => {
+    const editor = window.__introEditor;
+    const image = editor.getShape('shape:green');
+    editor.updateShape({ id: image.id, type: 'image', x: image.x + 198, y: image.y - 144 });
+  });
+  const greenPoint = await point('shape:green', .6, .6);
+  await page.mouse.click(greenPoint.x, greenPoint.y);
+  await page.waitForSelector('[aria-label="Fit image to Guide 1"]', { visible: true });
+  await page.click('[aria-label="Fit image to Guide 1"]');
+  assert.deepEqual(await greenImage(), { ...originalGreen, selected: ['shape:green'] });
+  const afterImageFit = await save();
+  assert.deepEqual(afterImageFit.animationSteps, queued.animationSteps);
+  assert.deepEqual(afterImageFit.highlightRegions, queued.highlightRegions);
+  assert.deepEqual(afterImageFit.globalAudioDurations, queued.globalAudioDurations);
+  console.log('Queue mode rejected pen taps and drags on the image, and Fit Image preserved its strokes and timeline.');
 
   await goTo('page:one', 'shape:red');
   await page.click('[data-tool="editbrush"]');
@@ -610,6 +706,40 @@ try {
   assert.deepEqual(rewind, frosted);
   assert.deepEqual(errors, []);
   console.log('Export renderer pixels passed: frosted brush clip, untouched image, swipe reveal, and backward seek.');
+
+  renderPayload = { ...payload, lesson: staticHighlightLesson };
+  const staticTimeline = compileVideoTimeline(staticHighlightLesson, 0, payload.options.tailSeconds);
+  const staticStart = staticTimeline.events.find(event => event.step.id === drawn[0].stepId).start;
+  const firstStaticFrame = Math.ceil(staticStart * 30);
+  await page.goto(`${base}/__video-render?job=no-swipe-test`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => window.__lessonVideo || window.__lessonVideoError);
+  assert.equal(await page.evaluate(() => window.__lessonVideoError), undefined);
+  const staticPath = `[data-overlay-step="${drawn[0].stepId}"] path`;
+  const seek = at => page.evaluate(at => window.__lessonVideo.seekFrame(at), at);
+  await seek(firstStaticFrame - 1);
+  assert.equal(await page.$(staticPath), null, 'static highlight is hidden before its cue');
+  await seek(firstStaticFrame);
+  assert.equal(await page.$eval(staticPath, path => path.getAttribute('d')), getBrushGeometry(drawn[0].brush).outline);
+  await seek(firstStaticFrame + 2);
+  assert.equal(await page.$eval(staticPath, path => path.getAttribute('d')), getBrushGeometry(drawn[0].brush).outline);
+  await seek(firstStaticFrame - 1);
+  assert.equal(await page.$(staticPath), null, 'rewinding hides the static highlight');
+  console.log('No Swipe shows the complete stroke from its first video frame and respects rewind.');
+
+  const imageStep = staticHighlightLesson.animationSteps.find(step => step.id === 'red');
+  const highlightStep = staticHighlightLesson.animationSteps.find(step => step.id === drawn[0].stepId);
+  await mount({ ...staticHighlightLesson, includeIntro: false, roughMode: false, globalAudioDurations: {},
+    highlightRegions: [drawn[0]], animationSteps: [{ ...imageStep, animation: 'appear' }, highlightStep] });
+  const livePath = `[data-region-id="${drawn[0].id}"] path`;
+  await page.click('[data-tool="nextstep"]');
+  await page.waitForSelector('[data-shape-id="shape:red"] img', { visible: true });
+  assert.equal(await page.$(livePath), null, 'the static stroke waits for its own manual step');
+  await page.click('[data-tool="nextstep"]');
+  await page.waitForSelector(livePath);
+  assert.equal(await page.$eval(livePath, path => path.getAttribute('d')), getBrushGeometry(drawn[0].brush).outline);
+  await page.click('[data-tool="previousstep"]');
+  await page.waitForSelector(livePath, { hidden: true });
+  console.log('No Swipe shows the complete stroke on manual reveal and hides it on rewind.');
 
   await mount(lesson);
   await clickLock('Locked');

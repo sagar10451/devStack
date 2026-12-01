@@ -10,6 +10,8 @@ const directory = await mkdtemp(join(tmpdir(), 'devstack-video-test-'));
 const fixture = join(directory, 'fixture.json');
 execFileSync(process.execPath, ['scripts/create-video-fixture.mjs', fixture], { stdio: 'inherit' });
 const payload = JSON.parse(await readFile(fixture, 'utf8'));
+payload.lesson.audioSyncGap = 1;
+payload.lesson.animationSteps[2].audio = { ...payload.lesson.animationSteps[1].audio, loop: true };
 async function submit(value) {
   const response = await fetch(`${base}/__video-export`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...value, options: { ...value.options, renderer } }) });
   const body = await response.json();
@@ -40,7 +42,7 @@ await writeFile(output, Buffer.from(await response.arrayBuffer()));
 const probe = JSON.parse(execFileSync(process.env.FFPROBE_PATH || 'ffprobe', ['-v', 'error', '-count_frames', '-show_streams', '-of', 'json', output], { encoding: 'utf8' }));
 const video = probe.streams.find(s => s.codec_type === 'video');
 assert.equal(video.width, 1920); assert.equal(video.height, 1080);
-assert.equal(video.r_frame_rate, '30/1'); assert.equal(Number(video.nb_read_frames), 93);
+assert.equal(video.r_frame_rate, '30/1'); assert.equal(Number(video.nb_read_frames), 120);
 assert.ok(probe.streams.some(s => s.codec_type === 'audio'));
 function pixel(at, x, y, file = output) {
   return [...execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-ss', String(at), '-i', file, '-vf', `crop=2:2:${x}:${y},scale=1:1`, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])];
@@ -49,6 +51,7 @@ const red = pixel(0, 800, 540), blue = pixel(1.95, 800, 540), green = pixel(2.8,
 assert.ok(red[0] > red[1] * 3 && red[0] > red[2] * 3, `First guide must be red: ${red}`);
 assert.ok(blue[2] > blue[0] * 3 && blue[2] > blue[1] * 3, `Second guide must be blue: ${blue}`);
 assert.ok(green[1] > green[0] * 3 && green[1] > green[2] * 3, `Second page must be green: ${green}`);
+assert.deepEqual(pixel(3.8, 800, 540), green, 'the final page remains visible through the gap');
 for (const [x, y] of [[4, 4], [1914, 4], [4, 1074], [1914, 1074]]) {
   const edge = pixel(0, x, y);
   assert.ok(edge[0] > edge[1] * 3 && edge[0] > edge[2] * 3, `Guide 1 must fill the frame, including (${x}, ${y}): ${edge}`);
@@ -74,6 +77,9 @@ function amplitude(at, frequency) {
 assert.ok(amplitude(.9, 880) < 100, 'The second clip must not play before its timeline event.');
 assert.ok(amplitude(1.05, 880) > 1500, 'The second clip must play at the Guide 2 event.');
 assert.ok(amplitude(1.4, 880) < 100, 'The second clip must stop at its saved trim end.');
+assert.ok(amplitude(2.9, 880) > 1000, 'The looping final clip plays before the gap.');
+const silentGap = pcm.subarray(Math.round(3.1 * 48000) * 2, Math.round(3.9 * 48000) * 2);
+assert.ok(silentGap.length > 0 && silentGap.every(sample => sample === 0), 'the gap must be silent even when the last clip loops');
 let markerOnset;
 for (let at = .94; at <= 1.06; at += .005) if (amplitude(at, 880) > 1000) { markerOnset = at; break; }
 assert.ok(markerOnset !== undefined && Math.abs(markerOnset - 1) < 1 / 30, `Audio marker timing must be within one video frame: ${markerOnset}`);

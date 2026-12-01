@@ -3,28 +3,46 @@ import type { RefObject } from 'react';
 import type { AnimationStep } from '../types';
 import { INTRO_ELECTRIC_SECONDS, introDuration, type IntroPlayback } from './playback';
 
-export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen }: {
+export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen, excludedPages }: {
   locked: boolean; steps: AnimationStep[]; currentStep: number; audioPlaying: boolean;
   audioRef: RefObject<HTMLAudioElement | null>; getAudioStarts: () => Map<string, number>;
   sheen: { id: string; startedAt: number } | null;
+  excludedPages: ReadonlySet<string>;
 }): IntroPlayback {
   const [elapsed, setElapsed] = useState<Record<string, number>>({});
   const starts = useRef<Record<string, number>>({});
   const previous = useRef(-1);
   const sounded = useRef(new Set<string>());
+  const wasAudioPlaying = useRef(false);
   useEffect(() => {
-    const effects = steps.flatMap((step, index) => step.introEffect ? [{ step, index }] : []);
+    const effects = steps.flatMap((step, index) =>
+      step.introEffect && !excludedPages.has(step.pageId ?? '') ? [{ step, index }] : []);
     let frame: number | undefined;
-    if (!locked) { starts.current = {}; sounded.current.clear(); previous.current = -1; setElapsed({}); return; }
+    if (!locked) {
+      starts.current = {};
+      sounded.current.clear();
+      previous.current = -1;
+      wasAudioPlaying.current = false;
+      setElapsed({});
+      return;
+    }
     const audioTimes = audioPlaying ? getAudioStarts() : new Map<string, number>();
-    if (!audioPlaying) {
+    const returningToManual = wasAudioPlaying.current && !audioPlaying;
+    wasAudioPlaying.current = audioPlaying;
+    if (returningToManual) {
+      // The narration clock already drove these steps. Keep them finished when manual control resumes.
+      starts.current = {};
+      previous.current = currentStep;
+    } else if (!audioPlaying) {
       const before = previous.current;
       for (const { step, index } of effects) {
         if (index > currentStep || currentStep < before && index >= currentStep) delete starts.current[step.id];
-        if (index <= currentStep && (index > before || currentStep < before && index === currentStep) && starts.current[step.id] === undefined) starts.current[step.id] = performance.now();
+        if (index <= currentStep && (index > before || currentStep < before && index === currentStep) && starts.current[step.id] === undefined) {
+          starts.current[step.id] = performance.now();
+          sounded.current.delete(step.id);
+        }
       }
       previous.current = currentStep;
-      sounded.current.clear();
     }
     const tick = (now: number) => {
       const values: Record<string, number> = {};
@@ -57,6 +75,6 @@ export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, aud
     };
     tick(performance.now());
     return () => { if (frame !== undefined) cancelAnimationFrame(frame); };
-  }, [locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen]);
+  }, [locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen, excludedPages]);
   return { locked, elapsed };
 }

@@ -12,6 +12,7 @@ import { PageRecordType, type Editor } from 'tldraw';
 interface PagePanelProps {
   editor: Editor | null;
   isLocked: boolean;
+  includeIntro: boolean;
   onShowTopics?: () => void;
   onPageCreated?: (pageId: string) => void;
   excludedPages?: Set<string>;
@@ -26,7 +27,7 @@ interface PageInfo {
   isCurrent: boolean;
 }
 
-export default function PagePanel({ editor, isLocked, onShowTopics, onPageCreated, excludedPages, onToggleExclude }: PagePanelProps) {
+export default function PagePanel({ editor, isLocked, includeIntro, onShowTopics, onPageCreated, excludedPages, onToggleExclude }: PagePanelProps) {
   const [pages, setPages] = useState<PageInfo[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
@@ -35,7 +36,7 @@ export default function PagePanel({ editor, isLocked, onShowTopics, onPageCreate
   useEffect(() => {
     if (!editor || isLocked) return;
     const refresh = () => {
-      const allPages = editor.getPages();
+      const allPages = editor.getPages().filter(page => includeIntro || !page.meta.introPage);
       const currentId = editor.getCurrentPageId() as string;
       const infos: PageInfo[] = allPages.map(p => ({
         id: p.id as string,
@@ -49,7 +50,7 @@ export default function PagePanel({ editor, isLocked, onShowTopics, onPageCreate
     refresh();
     const interval = setInterval(refresh, 500);
     return () => clearInterval(interval);
-  }, [editor, isLocked]);
+  }, [editor, isLocked, includeIntro]);
 
   const switchPage = useCallback((pageId: string) => {
     if (!editor) return;
@@ -106,6 +107,7 @@ export default function PagePanel({ editor, isLocked, onShowTopics, onPageCreate
     if (!editor) return;
     const allPages = editor.getPages();
     allPages.forEach((p, i) => {
+      if (p.meta.introPage) return;
       const expectedName = `Page ${i + 1}`;
       if (p.name !== expectedName) {
         editor.renamePage(p.id, expectedName);
@@ -116,7 +118,7 @@ export default function PagePanel({ editor, isLocked, onShowTopics, onPageCreate
   // Move a page up or down in the list
   const movePage = useCallback((pageId: string, direction: 'up' | 'down') => {
     if (!editor) return;
-    const allPages = editor.getPages();
+    const allPages = editor.getPages().filter(page => includeIntro || !page.meta.introPage);
     const currentIdx = allPages.findIndex(p => (p.id as string) === pageId);
     if (currentIdx === -1) return;
     const targetIdx = direction === 'up' ? currentIdx - 1 : currentIdx + 1;
@@ -134,7 +136,7 @@ export default function PagePanel({ editor, isLocked, onShowTopics, onPageCreate
 
     // Rename all pages sequentially after reorder
     setTimeout(() => renameAllSequential(), 50);
-  }, [editor, renameAllSequential]);
+  }, [editor, includeIntro, renameAllSequential]);
 
   if (isLocked) return null;
 

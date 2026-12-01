@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compileVideoTimeline, shapeStateAt, videoStateAt, videoPreflight, includedVideoRecords } from '../src/canvas/video/timeline.ts';
+import { compileVideoTimeline, shapeStateAt, videoGapFrame, videoStateAt, videoPreflight, includedVideoRecords } from '../src/canvas/video/timeline.ts';
 import { computeGoNextTimes, computeTimedEntries } from '../src/canvas/audioTimingUtils.ts';
 import { createFramePlan, reuseUntilFrame } from '../src/canvas/video/framePlan.ts';
 import { SWIPE_SECONDS, swipeProgressAt, swipeRevealAt } from '../src/canvas/swipeReveal.ts';
@@ -27,6 +27,25 @@ function lesson(steps = []) {
 function step(id, patch = {}) {
   return { id, shapeIds: ['shape:a'], pageId: 'page:a', label: id, animation: 'appear', duration: 400, ...patch };
 }
+test('Audio Sync Gap holds the last narrated frame and replaces the export hold', () => {
+  const source = lesson([
+    step('first', { animation: 'none' }),
+    step('move', { action: 'move', targetPosition: { x: 180, y: 80 }, duration: 1000 }),
+    step('later', { pageId: 'page:b', shapeIds: ['shape:b'] }),
+  ]);
+  source.globalAudioDurations = { first: .5, move: 1 };
+  source.audioSyncGap = 1.5;
+  const timeline = compileVideoTimeline(source, 1.42, 7);
+  assert.equal(timeline.gapStart, 1.42);
+  assert.equal(videoGapFrame(timeline), 43);
+  assert.equal(timeline.frameCount, 88);
+  const lastNarratedFrame = 42 / 30;
+  assert.deepEqual(videoStateAt(timeline, 2.9), videoStateAt(timeline, lastNarratedFrame));
+  assert.deepEqual(shapeStateAt(timeline, 'shape:a', 2.9), shapeStateAt(timeline, 'shape:a', lastNarratedFrame));
+  assert.equal(videoStateAt(timeline, 2.9).pageId, 'page:a', 'a later page cannot appear during the gap');
+  assert.ok(createFramePlan(timeline).boundaries.includes(43));
+  assert.equal(compileVideoTimeline({ ...source, audioSyncGap: 0 }, 1.42, 7).gapStart, undefined);
+});
 test('moving a card only reorders editable slots on its own page', () => {
   const a = step('a'), b = step('b'), other = step('other', { pageId: 'page:b' });
   const helper = step('helper', { shapeIds: ['shape:helper'] });
@@ -134,6 +153,13 @@ test('Brush Highlight needs its own queued step and exports its full reveal', ()
   assert.equal(shapeStateAt(timeline, 'shape:a', start).visible, false);
   assert.ok(timeline.duration >= start + BRUSH_HIGHLIGHT_SECONDS);
   assert.ok(createFramePlan(timeline).dynamicWindows.some(window => window.start <= start * 30 && window.end >= (start + BRUSH_HIGHLIGHT_SECONDS) * 30));
+  source.highlightRegions[0].noSwipe = true;
+  const staticTimeline = compileVideoTimeline(source, 0, 0);
+  const staticPlan = createFramePlan(staticTimeline);
+  assert.equal(staticTimeline.events[2].start, start);
+  assert.equal(staticTimeline.duration, timeline.duration);
+  assert.ok(staticPlan.boundaries.includes(Math.ceil(start * 30)));
+  assert.deepEqual(staticPlan.dynamicWindows, []);
 });
 test('Brush Highlight traces an elbow stroke from its drawn start at brush width', () => {
   const brush = { points: [{ x: .7, y: .2 }, { x: .3, y: .2 }, { x: .3, y: .6 }], radiusX: .02, radiusY: .02 };
@@ -340,6 +366,8 @@ test('intro effects stay deterministic on backward seeks and disable static fram
     step('chapter', { animation: 'none', action: 'none', introEffect: 'chapter', duration: 800 }),
   ]);
   source.snapshot.document.store['shape:a'] = { id: 'shape:a', typeName: 'shape', type: 'intro-scene', parentId: 'page:a', props: { role: 'logo', effectStepId: 'electric' } };
+  source.snapshot.document.store['page:a'].meta = { introPage: true };
+  source.includeIntro = true;
   source.globalAudioDurations = { electric: 6, chapter: .1, __start_chapter: .5 };
   const timeline = compileVideoTimeline(source, 2, 0);
   assert.equal(timeline.narrationStart, 1.9, 'narration starts one second after the sheen');
@@ -359,6 +387,13 @@ test('intro effects stay deterministic on backward seeks and disable static fram
   assert.equal(logoSheenStateAt(INTRO_ELECTRIC_SECONDS).visible, false);
   assert.equal(reuseUntilFrame(createFramePlan(timeline), 18, false), 19);
   assert.ok(reuseUntilFrame(createFramePlan(timeline), 36, false) > 37, 'the still logo frame can be reused during the hold');
+  const withoutIntro = { ...source, includeIntro: false };
+  const content = compileVideoTimeline(withoutIntro, 2, 0);
+  assert.equal(content.narrationStart, 0);
+  assert.equal(content.introLogoEffectId, undefined);
+  assert.deepEqual(content.pages, ['page:b']);
+  assert.equal(includedVideoRecords(withoutIntro).shapes.some(record => record.type === 'intro-scene'), false);
+  assert.deepEqual(compileVideoTimeline({ ...source, includeIntro: undefined }, 2, 0).pages, content.pages);
   source.excludedPages = ['page:a'];
   assert.equal(compileVideoTimeline(source, 2, 0).narrationStart, 0);
 });

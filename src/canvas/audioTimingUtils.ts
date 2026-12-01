@@ -2,6 +2,12 @@ import type { AnimationStep } from './types.ts';
 
 export const AUTO_GAP = 0.5;
 export const DEFAULT_DURATION = 2;
+export const SYNC_TIME_STEP = 0.25;
+export const AUDIO_SYNC_GAPS: readonly number[] = [0, 0.5, 1, 1.5, 2, 2.5, 3];
+
+export function normalizeAudioSyncGap(value: unknown): number {
+  return typeof value === 'number' && AUDIO_SYNC_GAPS.includes(value) ? value : 0;
+}
 
 export interface GoNextTimesParams {
   steps: AnimationStep[];

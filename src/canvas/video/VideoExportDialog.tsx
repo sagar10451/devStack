@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { normalizeAudioSyncGap } from '../audioTimingUtils';
 import { videoPreflight } from './timeline';
 import type { VideoPayload } from './timeline';
 
@@ -94,7 +95,9 @@ export default function VideoExportDialog({ payload, onClose }: { payload: Video
       {!job && <div className="flex flex-wrap items-center gap-5 text-sm">
         <label><input type="checkbox" checked={options.narration} onChange={e => setOptions({ ...options, narration: e.target.checked })} /> Include narration</label>
         <label><input type="checkbox" checked={options.background.enabled} onChange={e => setOptions({ ...options, background: { ...options.background, enabled: e.target.checked } })} /> Background music</label>
-        <label>Final hold (seconds) <input type="number" min={0} max={30} step={.5} value={options.tailSeconds} onChange={e => setOptions({ ...options, tailSeconds: Number(e.target.value) })} className="w-16 ml-1 rounded bg-black/30 border border-white/20 px-2" /></label>
+        {normalizeAudioSyncGap(payload.lesson.audioSyncGap) === 0 && (
+          <label>Final hold (seconds) <input type="number" min={0} max={30} step={.5} value={options.tailSeconds} onChange={e => setOptions({ ...options, tailSeconds: Number(e.target.value) })} className="w-16 ml-1 rounded bg-black/30 border border-white/20 px-2" /></label>
+        )}
       </div>}
       {!payload.lesson.globalAudioFile && <p className="text-xs text-slate-400">No narration file is attached. Only attached step audio, enabled music and timeline sound effects will be included.</p>}
       {(error || job?.error) && <p role="alert" className="whitespace-pre-wrap text-sm text-red-300 bg-red-400/10 rounded p-3">{error || job?.error}</p>}

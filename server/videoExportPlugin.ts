@@ -306,10 +306,11 @@ export async function renderVideoJob(job: Job, baseURL: string, projectRoot: str
       args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono');
       const filters = tracks.map((track, index) => `[${index}:a]aresample=48000,asetpts=PTS-STARTPTS${track.length ? `,atrim=duration=${track.length}` : ''},volume=${track.volume},adelay=${Math.round(track.start * 48000)}S:all=1[a${index}]`);
       const outputSamples = Math.round(timeline.duration * 48000);
+      const soundSamples = timeline.gapStart === undefined ? outputSamples : Math.round(timeline.gapStart * 48000);
       // Keep a silent input running until the exact end of the lesson, including
       // sections after the final narration or sound effect has finished.
       filters.push(`[${tracks.length}:a]atrim=end_sample=${outputSamples}[silence]`);
-      filters.push(`${tracks.map((_, index) => `[a${index}]`).join('')}[silence]amix=inputs=${tracks.length + 1}:normalize=0:duration=longest,atrim=end_sample=${outputSamples}[mixed]`);
+      filters.push(`${tracks.map((_, index) => `[a${index}]`).join('')}[silence]amix=inputs=${tracks.length + 1}:normalize=0:duration=longest,atrim=end_sample=${soundSamples}${soundSamples < outputSamples ? `,apad=whole_len=${outputSamples}` : ''}[mixed]`);
       args.push('-filter_complex', filters.join(';'), '-map', '[mixed]', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', audio);
       await command(ffmpeg, args, signal);
       await command(ffmpeg, ['-v', 'error', '-y', '-i', silent, '-i', audio, '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output], signal);

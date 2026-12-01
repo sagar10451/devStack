@@ -1,4 +1,4 @@
-import { VIDEO, documentRecords, videoStateAt } from './timeline.ts';
+import { VIDEO, documentRecords, videoGapFrame, videoStateAt } from './timeline.ts';
 import type { VideoTimeline } from './timeline.ts';
 import { SWIPE_SECONDS, SWIPE_GLOW_SECONDS } from '../swipeReveal.ts';
 import { GLOW_SECONDS } from '../glowRegion.ts';
@@ -16,7 +16,7 @@ export interface FramePlan {
 // output frame is still encoded. Reuse is allowed only when both this plan and
 // the browser's actual CSS animation state say the picture cannot change.
 export function createFramePlan(timeline: VideoTimeline): FramePlan {
-  const boundaries = new Set([0, timeline.frameCount]);
+  const boundaries = new Set([0, videoGapFrame(timeline), timeline.frameCount]);
   const windows: { start: number; end: number }[] = [];
   const at = (seconds: number) => {
     if (!Number.isFinite(seconds) || seconds < 0) return;
@@ -66,7 +66,7 @@ export function createFramePlan(timeline: VideoTimeline): FramePlan {
     if (region.type === 'glow') {
       moving(event.start, event.start + GLOW_SECONDS);
     } else if (region.type === 'highlight' && region.brush) {
-      moving(event.start, event.start + BRUSH_HIGHLIGHT_SECONDS);
+      if (!region.noSwipe) moving(event.start, event.start + BRUSH_HIGHLIGHT_SECONDS);
     } else if (region.type === 'mask') {
       at(event.start + .8); at(event.start + 1); at(event.start + 2);
       if (region.path?.length && region.revealType === 'swipe') {

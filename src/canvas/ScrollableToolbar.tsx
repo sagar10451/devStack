@@ -1,7 +1,11 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 
-export default function ScrollableToolbar({ children, className }: { children: ReactNode; className: string }) {
+export default function ScrollableToolbar({ children, className, revealSelector }: {
+  children: ReactNode;
+  className: string;
+  revealSelector?: string;
+}) {
   const wrapper = useRef<HTMLDivElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const contents = useRef<HTMLDivElement>(null);
@@ -27,6 +31,19 @@ export default function ScrollableToolbar({ children, className }: { children: R
     updateEdges();
     return () => observer.disconnect();
   }, [updateEdges]);
+
+  useLayoutEffect(() => {
+    const element = track.current;
+    const target = revealSelector && element?.querySelector(revealSelector);
+    if (!element || !target) return;
+    const viewport = element.getBoundingClientRect();
+    const controls = target.getBoundingClientRect();
+    if (controls.left < viewport.left || controls.width > viewport.width) {
+      element.scrollLeft += controls.left - viewport.left;
+    } else if (controls.right > viewport.right) {
+      element.scrollLeft += controls.right - viewport.right;
+    }
+  }, [revealSelector, edges.overflow]);
 
   const scroll = (direction: -1 | 1) => {
     const element = track.current;

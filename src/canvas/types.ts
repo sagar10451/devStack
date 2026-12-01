@@ -214,10 +214,14 @@ export interface LessonCanvasData {
   helperShapeIds?: string[];
   /** Pages excluded from animation flow */
   excludedPages?: string[];
+  /** Whether to include the branded opening in the lesson sequence. Defaults to false. */
+  includeIntro?: boolean;
   /** Global audio file name (stored on disk at /data/audio/{siteId}/{topic}/{subtopic}.mp3) */
   globalAudioFile?: string;
   /** Global audio durations — stepId → seconds (how long this step lasts before next fires) */
   globalAudioDurations?: Record<string, number>;
+  /** Silent hold after narration ends, in seconds. */
+  audioSyncGap?: number;
   /** @deprecated — old timestamp format, migrated to durations */
   globalAudioTimestamps?: Record<string, number>;
   /** Laser strokes per page — recorded during rough mode presenting */
@@ -270,6 +274,8 @@ export interface HighlightRegion {
   noBlur?: boolean;
   /** Override the sound default for an editable stroke. */
   soundEnabled?: boolean;
+  /** Show a Brush Highlight in full when its step starts. */
+  noSwipe?: boolean;
   /** Shape style: 'rect' (default sharp rectangle) or 'cloud' (organic bumpy blob) */
   shape?: 'rect' | 'cloud';
 }

@@ -14,7 +14,7 @@ import { SCENE, getSceneOutputCamera } from '../sceneLayout';
 import { nodeTypes } from '../diagram/nodeTypes';
 import { edgeTypes } from '../diagram/edgeTypes';
 import { generateHandDrawnHighlightPath } from './highlightGeometry';
-import { VIDEO, documentRecords, includedVideoRecords, shapeStateAt, videoStateAt } from './timeline';
+import { VIDEO, documentRecords, includedVideoRecords, shapeStateAt, videoGapFrame, videoPlaybackTime, videoStateAt } from './timeline';
 import type { VideoTimeline } from './timeline';
 import { createFramePlan, reuseUntilFrame } from './framePlan';
 import { getSwipeOutline, isSwipeInViewport, SWIPE_SECONDS } from '../swipeReveal';
@@ -77,7 +77,7 @@ export default function VideoScene({ timeline, onReady, onError }: {
     };
     const seekFrame = async (frame: number) => {
       if (!Number.isInteger(frame) || frame < 0 || frame >= timeline.frameCount) throw new Error('Video frame is out of range.');
-      const nextTime = frame / VIDEO.fps;
+      const nextTime = videoPlaybackTime(timeline, frame / VIDEO.fps);
       const next = videoStateAt(timeline, nextTime);
       if (editor.getCurrentPageId() !== next.pageId) editor.setCurrentPage(next.pageId as TLPageId);
       if (!loadedPageFonts.has(next.pageId)) {
@@ -183,6 +183,7 @@ export default function VideoScene({ timeline, onReady, onError }: {
         if (!image.naturalWidth) throw new Error('An image failed to decode.');
       }));
       await settle();
+      if (frame >= videoGapFrame(timeline)) return { reuseUntilFrame: timeline.frameCount };
       const cssActive = stage.getAnimations({ subtree: true }).some(animation => {
         const end = animation.effect?.getComputedTiming().endTime;
         const now = animation.currentTime;
@@ -273,7 +274,7 @@ export default function VideoScene({ timeline, onReady, onError }: {
               stepId={region.stepId} scale={outputScale} {...style} />;
           }
           if (brushHighlight) {
-            return <BrushHighlight key={region.id} brush={brushHighlight} color={region.color} elapsed={elapsed}
+            return <BrushHighlight key={region.id} brush={brushHighlight} color={region.color} elapsed={elapsed} noSwipe={region.noSwipe}
               stepId={region.stepId} {...style} />;
           }
           return <FreehandSwipeMask key={region.id} path={region.path!} brush={region.brush} noBlur={region.noBlur} elapsed={elapsed < 0 ? -1 : elapsed} stepId={region.stepId} imageShapeId={region.imageShapeId} frostScale={outputScale} {...style} />;

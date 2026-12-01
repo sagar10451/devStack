@@ -1,5 +1,5 @@
 import type { AnimationStep, LessonCanvasData } from '../types.ts';
-import { computeTimedEntries } from '../audioTimingUtils.ts';
+import { computeTimedEntries, normalizeAudioSyncGap } from '../audioTimingUtils.ts';
 import { SWIPE_GLOW_SECONDS } from '../swipeReveal.ts';
 import { INTRO_NARRATION_DELAY_SECONDS, introDuration, withoutIntroBrandingSteps } from '../intro/playback.ts';
 import { BRUSH_HIGHLIGHT_LABEL, BRUSH_HIGHLIGHT_SECONDS } from '../brushMask.ts';
@@ -13,16 +13,25 @@ export interface SnapshotRecord {
   id: string; typeName: string; type?: string; index?: string; parentId?: string;
   x?: number; y?: number; rotation?: number; opacity?: number;
   props?: Record<string, unknown>;
+  meta?: Record<string, unknown>;
 }
 export function documentRecords(lesson: LessonCanvasData): SnapshotRecord[] {
   const snapshot = lesson.snapshot as { document?: { store?: Record<string, SnapshotRecord> } };
   if (!snapshot?.document?.store) throw new Error('The lesson has no valid saved canvas snapshot.');
   return Object.values(snapshot.document.store);
 }
+function excludedVideoPages(lesson: LessonCanvasData, records: SnapshotRecord[]) {
+  const excluded = new Set(lesson.excludedPages || []);
+  for (const record of records) {
+    if (record.typeName !== 'page' || record.meta?.introPage !== true) continue;
+    if (lesson.includeIntro !== true) excluded.add(record.id);
+  }
+  return excluded;
+}
 export function includedVideoRecords(lesson: LessonCanvasData) {
   const records = documentRecords(lesson);
   const byId = new Map(records.map(record => [record.id, record]));
-  const excluded = new Set(lesson.excludedPages || []);
+  const excluded = excludedVideoPages(lesson, records);
   const shapes = records.filter(record => {
     if (record.typeName !== 'shape') return false;
     let parent = record.parentId;
@@ -40,6 +49,7 @@ export interface TimedStep { step: AnimationStep; start: number; index: number; 
 export interface VideoTimeline {
   lesson: LessonCanvasData; pages: string[]; steps: AnimationStep[]; events: TimedStep[];
   introLogoEffectId?: string; narrationStart: number;
+  gapStart?: number;
   duration: number; frameCount: number;
 }
 export interface VideoOptions {
@@ -56,7 +66,7 @@ export { isOverlayStep };
 export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0, tailSeconds = 1): VideoTimeline {
   if (!lesson.sceneLayout) throw new Error('Enable 16:9 Scene before exporting.');
   const records = documentRecords(lesson);
-  const excluded = new Set(lesson.excludedPages || []);
+  const excluded = excludedVideoPages(lesson, records);
   const allPages = records.filter(r => r.typeName === 'page')
     .sort((a, b) => (a.index || '') < (b.index || '') ? -1 : (a.index || '') > (b.index || '') ? 1 : 0).map(r => r.id);
   const pages = allPages.filter(id => !excluded.has(id));
@@ -138,9 +148,20 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
     }
   }
   if (!Number.isFinite(tailSeconds) || tailSeconds < 0 || tailSeconds > 30) throw new Error('Final hold must be between 0 and 30 seconds.');
-  const duration = Math.max(1 / VIDEO.fps, end + tailSeconds);
+  const gap = normalizeAudioSyncGap(lesson.audioSyncGap);
+  const gapStart = gap > 0 ? (audioDuration > 0 ? narrationStart + audioDuration : end) : undefined;
+  const duration = Math.max(1 / VIDEO.fps, (gapStart ?? end) + (gapStart === undefined ? tailSeconds : gap));
   const frameCount = Math.ceil(duration * VIDEO.fps - 1e-8);
-  return { lesson, pages, steps, events, introLogoEffectId, narrationStart, duration: frameCount / VIDEO.fps, frameCount };
+  return { lesson, pages, steps, events, introLogoEffectId, narrationStart, gapStart, duration: frameCount / VIDEO.fps, frameCount };
+}
+
+export function videoGapFrame(timeline: VideoTimeline): number {
+  return timeline.gapStart === undefined ? timeline.frameCount : Math.ceil(timeline.gapStart * VIDEO.fps - 1e-8);
+}
+
+export function videoPlaybackTime(timeline: VideoTimeline, time: number): number {
+  if (timeline.gapStart === undefined || time < timeline.gapStart) return time;
+  return Math.max(0, videoGapFrame(timeline) - 1) / VIDEO.fps;
 }
 
 function defaultCamera(lesson: LessonCanvasData, pageId: string): SceneCamera {
@@ -150,6 +171,7 @@ function defaultCamera(lesson: LessonCanvasData, pageId: string): SceneCamera {
 }
 export function videoStateAt(timeline: VideoTimeline, time: number) {
   if (!Number.isFinite(time) || time < 0) throw new Error('Invalid video time.');
+  time = videoPlaybackTime(timeline, time);
   let pageId = timeline.pages[0];
   let currentStep = -1;
   let camera = defaultCamera(timeline.lesson, pageId);
@@ -198,6 +220,7 @@ function shapeHistory(timeline: VideoTimeline, id: string): ShapeHistory {
   return histories.get(id) || { events: [] };
 }
 export function shapeStateAt(timeline: VideoTimeline, id: string, time: number): ShapeVideoState {
+  time = videoPlaybackTime(timeline, time);
   const { events, preloaded } = shapeHistory(timeline, id);
   let state: ShapeVideoState = { visible: events.length === 0, elapsed: 0, duration: 0 };
   if (preloaded) state.visible = true;
@@ -226,13 +249,13 @@ export function shapeStateAt(timeline: VideoTimeline, id: string, time: number):
 
 // Fail explicitly for features that don't yet have a faithful frame-based implementation.
 export function videoPreflight(lesson: LessonCanvasData): string[] {
-  const pendingRegions = getPendingQueueRegions(lesson.highlightRegions ?? [], lesson.animationSteps);
-  if (pendingRegions.length) {
-    return [getPendingQueueMessage(pendingRegions)];
-  }
   const errors: string[] = [];
   let records: SnapshotRecord[], timeline: VideoTimeline;
   try {
+    const excluded = excludedVideoPages(lesson, documentRecords(lesson));
+    const pendingRegions = getPendingQueueRegions(lesson.highlightRegions ?? [], lesson.animationSteps)
+      .filter(region => !excluded.has(region.pageId));
+    if (pendingRegions.length) return [getPendingQueueMessage(pendingRegions)];
     const included = includedVideoRecords(lesson);
     records = [...included.shapes, ...included.assets]; timeline = compileVideoTimeline(lesson);
   } catch (error) { return [(error as Error).message]; }

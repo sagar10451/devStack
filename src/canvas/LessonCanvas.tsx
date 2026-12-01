@@ -36,7 +36,7 @@ import PagePanel from './PagePanel';
 import { applyIdleAnimation } from './animationEngine';
 import { applyStepAnimation, clearStepAnimations, applyBlinkAnimation, applyMoveAnimation, applyTeleportAnimation, rewindMoveRecords, applyZoomToShapes, rewindZoom } from './stepAnimations';
 import type { MoveRecord } from './stepAnimations';
-import { DEFAULT_DURATION, computeGoNextTimes, computeTimedEntries } from './audioTimingUtils';
+import { DEFAULT_DURATION, computeGoNextTimes, computeTimedEntries, normalizeAudioSyncGap } from './audioTimingUtils';
 import { insertTimelineStepOnPage, isMainTimelineCard, moveTimelineCard, type TimelineCardDestination } from './timelineCardOrder';
 import { audioSyncShapeIds, getAudioSyncBounds, getAudioSyncPage, getAudioSyncPageLabel } from './audioSyncCanvas';
 import { parseClipboardLines } from './pasteUtils';
@@ -87,6 +87,7 @@ const FREEHAND_OUTLINE_TOOLS = [
 
 type FreehandTool = 'fade' | typeof FREEHAND_OUTLINE_TOOLS[number]['mode'];
 const DRAWING_HISTORY_LABELS = new Set([BRUSH_HIGHLIGHT_LABEL, GLOW_STEP_LABEL, PAINT_BW_NO_BLUR_LABEL]);
+const OPT_IN_TOOLBAR_TOOLS = new Set(['sceneguide', 'fitimage', 'resetzoom']);
 
 const TOOLBAR_TOOLS = [
   { id: 'previousstep', label: 'Previous step' },
@@ -115,12 +116,14 @@ const TOOLBAR_TOOLS = [
   { id: 'flip', label: 'Flip' },
   { id: 'video', label: 'Export video' },
   { id: 'scene', label: '16:9 Scene' },
+  { id: 'fitimage', label: 'Fit image to guide' },
   { id: 'guide', label: 'Guide' },
   { id: 'addguide', label: 'Add guide' },
   { id: 'removeguide', label: 'Remove guide' },
   { id: 'guideheight', label: 'Guide dimensions / presets' },
   { id: 'viewguide', label: 'View guide / 75% zoom' },
   { id: 'sceneguide', label: 'Active guide selector' },
+  { id: 'resetzoom', label: 'Reset Zoom' },
   { id: 'bw', label: 'B&W' },
   { id: 'mode', label: 'Mode' },
   { id: 'topic', label: 'Topic' },
@@ -419,8 +422,19 @@ export default function LessonCanvas({
   const imageGlowColorsRef = useRef(imageGlowColors);
   imageGlowColorsRef.current = imageGlowColors;
 
-  // Pages excluded from animation flow (still editable when unlocked)
-  const [excludedPages, setExcludedPages] = useState<Set<string>>(new Set(initialData?.excludedPages || []));
+  const [includeIntro, setIncludeIntro] = useState(initialData?.includeIntro === true);
+  const includeIntroRef = useRef(includeIntro);
+  const [introPageIds, setIntroPageIds] = useState<string[]>([]);
+  const introPageIdsRef = useRef<string[]>([]);
+  // Manually excluded pages remain separate from the intro switch.
+  const [manuallyExcludedPages, setExcludedPages] = useState<Set<string>>(new Set(initialData?.excludedPages || []));
+  const manuallyExcludedPagesRef = useRef(manuallyExcludedPages);
+  manuallyExcludedPagesRef.current = manuallyExcludedPages;
+  const excludedPages = useMemo(() => {
+    const excluded = new Set(manuallyExcludedPages);
+    if (!includeIntro) for (const id of introPageIds) excluded.add(id);
+    return excluded;
+  }, [includeIntro, introPageIds, manuallyExcludedPages]);
   const excludedPagesRef = useRef(excludedPages);
   excludedPagesRef.current = excludedPages;
 
@@ -438,6 +452,20 @@ export default function LessonCanvas({
   const [globalAudioPlaying, setGlobalAudioPlaying] = useState(false);
   const [globalAudioCurrentTime, setGlobalAudioCurrentTime] = useState(0);
   const [globalAudioDuration, setGlobalAudioDuration] = useState(0);
+  const [audioSyncGap, setAudioSyncGap] = useState(() => normalizeAudioSyncGap(initialData?.audioSyncGap));
+  const audioSyncGapRef = useRef(audioSyncGap);
+  audioSyncGapRef.current = audioSyncGap;
+  const audioGapHold = useRef<{ timer: ReturnType<typeof setTimeout>; animations: Animation[] } | null>(null);
+  const finishAudioGap = useCallback(() => {
+    const hold = audioGapHold.current;
+    if (!hold) return;
+    audioGapHold.current = null;
+    clearTimeout(hold.timer);
+    for (const animation of hold.animations) {
+      if (animation.playState === 'paused') animation.play();
+    }
+    setGlobalAudioPlaying(false);
+  }, []);
   const isAudioDrivenRef = useRef(false);
   const [audioCountdown, setAudioCountdown] = useState<number | null>(null); // null = no countdown, number = seconds remaining
   const audioCountdownRef = useRef<ReturnType<typeof setInterval> | null>(null); // true when presentation is auto-advancing via global audio
@@ -512,6 +540,10 @@ export default function LessonCanvas({
   const [brushMode, setBrushMode] = useState<'draw' | 'draw-highlight' | 'queue' | 'edit' | null>(null);
   const [queueChoiceIds, setQueueChoiceIds] = useState<string[]>([]);
   const [queueOrder, setQueueOrder] = useState<string[]>([]);
+  const [queuedStrokeHistory, setQueuedStrokeHistory] = useState<{ regionId: string; stepId: string }[]>([]);
+  const latestQueuedStroke = queuedStrokeHistory.findLast(({ regionId, stepId }) =>
+    queuedRegionStepIds.has(stepId) && highlightRegions.some(region => region.id === regionId && region.stepId === stepId)
+  );
   const queueBadgeNumbers = useMemo(() => {
     const numbers = new Map(queueOrder.map((id, index) => [id, index + 1]));
     for (const { id } of pendingRegions) {
@@ -524,15 +556,17 @@ export default function LessonCanvas({
   const [brushDiameter, setBrushDiameter] = useState(24);
   const [brushError, setBrushError] = useState('');
   const [showQueueReview, setShowQueueReview] = useState(false);
+  const visiblePendingRegions = useMemo(() => includeIntro ? pendingRegions
+    : pendingRegions.filter(region => !introPageIds.includes(region.pageId)), [includeIntro, pendingRegions, introPageIds]);
   const ensureRegionsQueued = useCallback(() => {
-    if (!pendingRegions.length) return true;
+    if (!visiblePendingRegions.length) return true;
     setShowQueueReview(true);
     return false;
-  }, [pendingRegions]);
+  }, [visiblePendingRegions]);
   useLayoutEffect(() => registerPresentationGuard(ensureRegionsQueued), [registerPresentationGuard, ensureRegionsQueued]);
   useEffect(() => {
-    if (!pendingRegions.length) setShowQueueReview(false);
-  }, [pendingRegions.length]);
+    if (!visiblePendingRegions.length) setShowQueueReview(false);
+  }, [visiblePendingRegions.length]);
 
   // Narration may batch several steps at one timestamp. Advance by audio time,
   // keeping only the regions that are changing on any given frame.
@@ -541,7 +575,7 @@ export default function LessonCanvas({
     const audio = globalAudioRef.current;
     const starts = regionStartsRef.current;
     const entries = computeTimedEntries({
-      steps: animationSteps, pageIds: editor.getPages().map(page => page.id as string),
+      steps: animationSteps, pageIds: editor.getPages().filter(page => includeIntro || !page.meta.introPage).map(page => page.id),
       durations: globalAudioDurations,
       pageTopicVisible: pageTopicVisibleRef.current, pageSubtitleVisible: pageSubtitleVisibleRef.current,
       pageTopicModes: pageTopicModesRef.current, pageSubtitleModes: pageSubtitleModesRef.current,
@@ -568,6 +602,7 @@ export default function LessonCanvas({
     let previousTime = -1;
     let frame = 0;
     const tick = (now: number) => {
+      if (audioGapHold.current) return;
       const time = audio.currentTime;
       if (time < previousTime) {
         // A backward seek can hide future cues and reactivate completed ones.
@@ -608,7 +643,7 @@ export default function LessonCanvas({
     };
     tick(performance.now());
     return () => cancelAnimationFrame(frame);
-  }, [isLocked, timedRegions, regionClock, animationSteps, globalAudioPlaying, globalAudioDurations, editor, roughMode]);
+  }, [isLocked, timedRegions, regionClock, animationSteps, globalAudioPlaying, globalAudioDurations, editor, roughMode, includeIntro]);
 
   // Manual reveals continue past the next step and restart when rewound.
   useEffect(() => {
@@ -685,6 +720,8 @@ export default function LessonCanvas({
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null);
   const [strokeRevealRequest, setStrokeRevealRequest] = useState<(TimelineRevealRequest & { timeline: 'main' | 'audio' }) | null>(null);
   const { hiddenTools, toggleTool, ready: toolbarPreferencesReady, error: toolbarPreferencesError } = useToolbarPreferences(siteId, topicSlug, subtopicSlug);
+  // Opt-in controls use a separate preference key so existing hidden-tool lists still default to off.
+  const toolbarToolEnabled = (id: string) => OPT_IN_TOOLBAR_TOOLS.has(id) ? hiddenTools.has(`show-${id}`) : !hiddenTools.has(id);
   const pendingHighlightsRef = useRef<{ region: HighlightRegion; step: AnimationStep }[]>([]);
   const quickPlay = true;
   const [showGlowOnePicker, setShowGlowOnePicker] = useState(false);
@@ -837,43 +874,6 @@ export default function LessonCanvas({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // ─── Load global audio file from disk on mount ─────────────────────────
-  useEffect(() => {
-    if (!globalAudioFileName || !siteId || !topicSlug) return;
-    const url = `/__load-audio?siteId=${encodeURIComponent(siteId)}&topicSlug=${encodeURIComponent(topicSlug)}&fileName=${encodeURIComponent(globalAudioFileName)}`;
-    setGlobalAudioUrl(url);
-    let cancelled = false;
-    // Fetch as blob for reliable seeking (dev server doesn't support Range requests)
-    fetch(url)
-      .then(r => r.blob())
-      .then(blob => {
-        if (cancelled) return;
-        const blobUrl = URL.createObjectURL(blob);
-        setGlobalAudioUrl(blobUrl);
-        const audio = new Audio(blobUrl);
-        audio.preload = 'auto';
-        audio.addEventListener('loadedmetadata', () => {
-          setGlobalAudioDuration(audio.duration);
-        });
-        audio.addEventListener('timeupdate', () => {
-          setGlobalAudioCurrentTime(audio.currentTime);
-        });
-        audio.addEventListener('ended', () => {
-          setGlobalAudioPlaying(false);
-        });
-        globalAudioRef.current = audio;
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      if (globalAudioRef.current) {
-        globalAudioRef.current.pause();
-        globalAudioRef.current.src = '';
-        globalAudioRef.current = null;
-      }
-    };
-  }, [globalAudioFileName, siteId, topicSlug]);
-
   // ─── Load background music from /public/sounds/bgmusic.mp3 (global) ─────
   useEffect(() => {
     const audio = new Audio('/sounds/bgmusic.mp3');
@@ -1015,6 +1015,25 @@ export default function LessonCanvas({
       const origin = getActiveGuideForPage(pageId);
       setSceneCamera(editor, { x: -origin.x, y: -origin.y, z: 1 }, { force: true });
     }
+  };
+
+  const fitSelectedImage = () => {
+    if (!editor || isLocked || !sceneLayout || brushMode === 'queue') return;
+    const [image, ...otherShapes] = editor.getSelectedShapes();
+    if (image?.type !== 'image' || otherShapes.length > 0) return;
+    const pageId = editor.getCurrentPageId();
+    const guide = getActiveGuideForPage(pageId);
+    const asset = image.props.assetId ? editor.getAsset(image.props.assetId) : undefined;
+    const dimensions = asset?.type === 'image' ? asset.props : image.props;
+    const fitted = fitImageToScene(dimensions.w, dimensions.h, guide);
+    if (!fitted) return;
+    editor.markHistoryStoppingPoint('fit image to guide');
+    editor.run(() => {
+      editor.reparentShapes([image.id], pageId);
+      editor.updateShape({ id: image.id, type: 'image', x: fitted.x, y: fitted.y, rotation: 0,
+        props: { w: fitted.w, h: fitted.h, crop: null } });
+    });
+    selectSceneGuide(getActiveGuideIndex(pageId));
   };
 
   const addGuide = () => {
@@ -1170,36 +1189,50 @@ export default function LessonCanvas({
       .catch(() => { /* no public canvas data */ });
   }, [siteId, topicSlug, subtopicSlug]);
 
+  const trackIntroPages = useCallback((ed: Editor) => {
+    const ids = ed.getPages().filter(page => page.meta.introPage === true).map(page => page.id);
+    introPageIdsRef.current = ids;
+    setIntroPageIds(ids);
+  }, []);
+
+  const prepareCanvasIntro = useCallback((ed: Editor) => {
+    const originalPages = ed.getPages().map(page => page.id);
+    const originalSteps = animationStepsRef.current;
+    const result = prepareIntroPage(ed, originalSteps, subtopicTitle);
+    if (!result) return null;
+    trackIntroPages(ed);
+    if (result.created) {
+      setGuideBordersMap(previous => ({ ...previous, [result.pageId]: [{ x: 0, y: 0 }] }));
+      setGuideCountMap(previous => ({ ...previous, [result.pageId]: 1 }));
+    }
+    if (result.steps !== originalSteps) {
+      animationStepsRef.current = result.steps;
+      setAnimationSteps(result.steps);
+      const pageIds = ed.getPages().map(page => page.id);
+      setSubTopicLabels(labels => rebaseIntroLabels(labels, originalPages, pageIds, originalSteps, result.steps));
+    }
+    return result.pageId;
+  }, [subtopicTitle, trackIntroPages]);
+
   // ─── tldraw callbacks ────────────────────────────────────────────────────
   const handleEditorReady = useCallback((ed: Editor) => {
-    const originalPages = ed.getPages().map(page => page.id as string);
-    const originalSteps = animationStepsRef.current;
+    let introPageId: ReturnType<Editor['getCurrentPageId']> | null = null;
     ed.run(() => {
       if (!initialData && topicSlug === 'java' && subtopicSlug === 'oop-concepts') {
         animationStepsRef.current = createSampleOOPLesson(ed);
       }
-      const result = prepareIntroPage(ed, animationStepsRef.current, subtopicTitle);
-      if (result) {
-        const savedPage = ed.getPages().find(page => page.id === initialData?.editingPageId);
-        const contentPages = ed.getPages().filter(page => page.id !== result.pageId);
-        const contentPage = savedPage ?? contentPages.find(page => ed.getPageShapeIds(page.id).size > 0) ?? contentPages[0];
-        if (result.created) {
-          setGuideBordersMap(previous => ({ ...previous, [result.pageId]: [{ x: 0, y: 0 }] }));
-          setGuideCountMap(previous => ({ ...previous, [result.pageId]: 1 }));
-        }
-        if (result.steps !== originalSteps) {
-          animationStepsRef.current = result.steps;
-          setAnimationSteps(result.steps);
-          const pageIds = ed.getPages().map(page => page.id as string);
-          setSubTopicLabels(labels => rebaseIntroLabels(labels, originalPages, pageIds, originalSteps, result.steps));
-        }
-        editingPageIdRef.current = contentPage?.id ?? null;
-        if (savedPage && initialData?.camera) editingCameraRef.current = initialData.camera;
-        ed.setCurrentPage(result.pageId);
-      }
+      if (includeIntroRef.current) introPageId = prepareCanvasIntro(ed);
+      else trackIntroPages(ed);
+      const contentPages = ed.getPages().filter(page => !page.meta.introPage);
+      const savedPage = ed.getPages().find(page => page.id === initialData?.editingPageId && (includeIntroRef.current || !page.meta.introPage));
+      const contentPage = savedPage ?? contentPages.find(page => ed.getPageShapeIds(page.id).size > 0) ?? contentPages[0];
+      editingPageIdRef.current = contentPage?.id ?? null;
+      if (savedPage && initialData?.camera) editingCameraRef.current = initialData.camera;
+      const firstContentPage = contentPages.find(page => !manuallyExcludedPagesRef.current.has(page.id));
+      const initialPageId = introPageId && !manuallyExcludedPagesRef.current.has(introPageId)
+        ? introPageId : firstContentPage?.id ?? contentPage?.id;
+      if (initialPageId) ed.setCurrentPage(initialPageId);
     }, { history: 'ignore' });
-    const firstPage = ed.getPages()[0];
-    const hasIntro = firstPage.meta.introPage === true;
     setEditor(ed);
     editorRef.current = ed;
     // Inject blanket hide-all style to prevent flash of unstyled shapes
@@ -1209,14 +1242,14 @@ export default function LessonCanvas({
     document.head.appendChild(blanketStyle);
     setTimeout(() => {
       // Restore saved camera position
-      if (hasIntro) {
-        const origin = getGuideBordersForPage(firstPage.id)[0];
+      if (introPageId && ed.getCurrentPageId() === introPageId) {
+        const origin = getGuideBordersForPage(introPageId)[0];
         setSceneCamera(ed, { x: -origin.x, y: -origin.y, z: 1 }, { force: true });
-      } else if (initialData?.camera) {
-        setSceneCamera(ed, initialData.camera);
       } else if (sceneLayoutRef.current) {
         const origin = getActiveGuideForPage(ed.getCurrentPageId() as string);
         setSceneCamera(ed, { x: -origin.x, y: -origin.y, z: 1 }, { force: true });
+      } else if (initialData?.camera && ed.getCurrentPageId() === initialData.editingPageId) {
+        setSceneCamera(ed, initialData.camera, { force: true });
       }
       applyAnimationState(ed, animationStepsRef.current, -1);
       ed.updateInstanceState({ isReadonly: true });
@@ -1277,7 +1310,7 @@ export default function LessonCanvas({
       if (anyBroken) setTimeout(() => recoverImages(attempt + 1), 1000);
     };
     setTimeout(() => recoverImages(0), 2000);
-  }, [initialData, topicSlug, subtopicSlug, subtopicTitle]);
+  }, [initialData, topicSlug, subtopicSlug, prepareCanvasIntro, trackIntroPages]);
 
   // Re-apply animation state for RF elements after they mount (initial page load)
   // Track tldraw camera for RF viewport sync + auto-snap guide 1 on page switch
@@ -1543,6 +1576,7 @@ export default function LessonCanvas({
       document.body.classList.remove('audio-playing-fullscreen');
       // Only stop audio when EXITING fullscreen (was presenting → not presenting)
       if (wasPresenting && !isPresenting && (globalAudioPlaying || narrationStartTimer.current !== null || audioCountdown !== null)) {
+        finishAudioGap();
         resetIntroPlayback();
         if (audioCountdownRef.current) {
           clearInterval(audioCountdownRef.current);
@@ -1586,7 +1620,7 @@ export default function LessonCanvas({
       }
     }
     return () => { document.body.classList.remove('audio-playing-fullscreen'); };
-  }, [isPresenting, globalAudioPlaying, audioCountdown, resetIntroPlayback]);
+  }, [isPresenting, globalAudioPlaying, audioCountdown, resetIntroPlayback, finishAudioGap]);
 
   // ─── Laser stroke playback during audio auto-play ───────────────────────
   // Helper: compute camera group index from a step index
@@ -2149,12 +2183,7 @@ export default function LessonCanvas({
     markDirty();
   }, [isLocked]);
 
-  const deleteTimelineStroke = useCallback((id: string) => {
-    const steps = animationStepsRef.current;
-    const step = steps.find(candidate => candidate.id === id);
-    if (isLockedRef.current || !step || !isOverlayStep(step) || !strokeStepIds.has(id)) return false;
-    if (!window.confirm(`Delete this ${step.label} stroke from the canvas and both timelines?`)) return false;
-    handleStepsChange(steps.filter(candidate => candidate.id !== id));
+  const clearRemovedStrokeCard = useCallback((id: string) => {
     setEditingHighlightId(null);
     setHighlightedStepId(current => current === id ? null : current);
     setAudioSyncCardId(current => current === id ? null : current);
@@ -2166,8 +2195,17 @@ export default function LessonCanvas({
       for (const key of keys) delete next[key];
       return next;
     });
+  }, []);
+
+  const deleteTimelineStroke = useCallback((id: string) => {
+    const steps = animationStepsRef.current;
+    const step = steps.find(candidate => candidate.id === id);
+    if (isLockedRef.current || !step || !isOverlayStep(step) || !strokeStepIds.has(id)) return false;
+    if (!window.confirm(`Delete this ${step.label} stroke from the canvas and both timelines?`)) return false;
+    handleStepsChange(steps.filter(candidate => candidate.id !== id));
+    clearRemovedStrokeCard(id);
     return true;
-  }, [strokeStepIds, handleStepsChange]);
+  }, [strokeStepIds, handleStepsChange, clearRemovedStrokeCard]);
 
   const handleMoveTimelineCard = useCallback((id: string, destination: TimelineCardDestination) => {
     if (isLockedRef.current) return;
@@ -2630,6 +2668,9 @@ export default function LessonCanvas({
       const before = previousPages;
       previousPages = pages;
       if (!removed.length && !added.length) return;
+      // The toolbar transaction already restores the steps and labels for an inserted intro.
+      if (intro.length === introPageIdsRef.current.length && intro.every(page => introPageIdsRef.current.includes(page.id))) return;
+      trackIntroPages(editor);
       const oldSteps = animationStepsRef.current;
       const restored = added.flatMap(page => introStepsForPage(editor, page.id));
       const ids = new Set(restored.map(step => step.id));
@@ -2642,13 +2683,13 @@ export default function LessonCanvas({
       for (const page of added) recentlyDuplicatedPagesRef.current.delete(page.id);
       markDirty();
     }, { scope: 'document' });
-  }, [editor, markDirty]);
+  }, [editor, markDirty, trackIntroPages]);
 
   // Backfill pageId on existing steps that don't have one (runs once on mount)
   useEffect(() => {
     if (!editor) return;
     const pages = editor.getPages();
-    const firstPageId = pages[0]?.id as string;
+    const firstPageId = (pages.find(page => !page.meta.introPage) ?? pages[0])?.id;
     if (!firstPageId) return;
     setAnimationSteps(prev => {
       const needsFix = prev.some(s => !s.pageId);
@@ -2867,6 +2908,59 @@ export default function LessonCanvas({
     audioGainRef.current = null;
   }, []);
 
+  // ─── Load global audio file from disk on mount ─────────────────────────
+  useEffect(() => {
+    if (!globalAudioFileName || !siteId || !topicSlug) return;
+    const url = `/__load-audio?siteId=${encodeURIComponent(siteId)}&topicSlug=${encodeURIComponent(topicSlug)}&fileName=${encodeURIComponent(globalAudioFileName)}`;
+    setGlobalAudioUrl(url);
+    let cancelled = false;
+    // Fetch as blob for reliable seeking (dev server doesn't support Range requests)
+    fetch(url)
+      .then(r => r.blob())
+      .then(blob => {
+        if (cancelled) return;
+        const blobUrl = URL.createObjectURL(blob);
+        setGlobalAudioUrl(blobUrl);
+        const audio = new Audio(blobUrl);
+        audio.preload = 'auto';
+        audio.addEventListener('loadedmetadata', () => {
+          setGlobalAudioDuration(audio.duration);
+        });
+        audio.addEventListener('timeupdate', () => {
+          setGlobalAudioCurrentTime(audio.currentTime);
+        });
+        audio.addEventListener('ended', () => {
+          if (globalAudioRef.current !== audio) return;
+          const seconds = audioSyncGapRef.current;
+          if (seconds === 0 || !isLockedRef.current) {
+            setGlobalAudioPlaying(false);
+            return;
+          }
+          finishAudioGap();
+          editorRef.current?.stopCameraAnimation();
+          bgMusicRef.current?.pause();
+          stopStepAudio();
+          const animations = document.getElementById('canvas-export-area')
+            ?.getAnimations({ subtree: true }).filter(animation => animation.playState === 'running') ?? [];
+          for (const animation of animations) animation.pause();
+          // Keep the playback view and its audio clock in place until the silent hold ends.
+          const timer = setTimeout(finishAudioGap, seconds * 1000);
+          audioGapHold.current = { timer, animations };
+        });
+        globalAudioRef.current = audio;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      finishAudioGap();
+      if (globalAudioRef.current) {
+        globalAudioRef.current.pause();
+        globalAudioRef.current.src = '';
+        globalAudioRef.current = null;
+      }
+    };
+  }, [globalAudioFileName, siteId, topicSlug, finishAudioGap, stopStepAudio]);
+
   // ─── Global Audio control callbacks ──────────────────────────────────────
   const handleGlobalAudioPlayPause = useCallback(() => {
     const audio = globalAudioRef.current;
@@ -2919,6 +3013,7 @@ export default function LessonCanvas({
   }, [siteId, topicSlug, subtopicSlug, markDirty, resetIntroPlayback]);
 
   const resetNarrationPlayback = useCallback((audio: HTMLAudioElement) => {
+    finishAudioGap();
     resetIntroPlayback();
     audio.pause();
     audio.currentTime = 0;
@@ -2932,14 +3027,14 @@ export default function LessonCanvas({
     const ed = editorRef.current;
     const first = animationStepsRef.current.find(step => !excludedPagesRef.current.has(step.pageId || ''));
     const firstPage = ed?.getPages().find(page => !excludedPagesRef.current.has(page.id));
-    const pageId = firstPage?.meta.introPage === true ? firstPage.id : first?.pageId;
+    const pageId = firstPage?.meta.introPage === true ? firstPage.id : first?.pageId ?? firstPage?.id;
     if (ed && pageId) {
       ed.setCurrentPage(pageId as ReturnType<Editor['getCurrentPageId']>);
       const guide = getGuideBordersForPage(pageId)[0] || { x: 0, y: 0 };
       setSceneCamera(ed, (first?.pageId === pageId && first.cameraPosition) || { x: -guide.x, y: -guide.y, z: 1 }, { force: true });
       applyAnimationState(ed, animationStepsRef.current, -1);
     }
-  }, [resetIntroPlayback, stopStepAudio, getGuideBordersForPage, applyAnimationState]);
+  }, [resetIntroPlayback, stopStepAudio, getGuideBordersForPage, applyAnimationState, finishAudioGap]);
 
   const startNarrationAfterIntro = useCallback((audio: HTMLAudioElement, fallbackDelay: number, withMusic: boolean) => {
     const ed = editorRef.current;
@@ -2958,7 +3053,7 @@ export default function LessonCanvas({
           bgMusicRef.current.play().catch(() => {});
         }
       }).catch(() => {});
-    }, logoId ? INTRO_NARRATION_DELAY_SECONDS * 1000 : fallbackDelay);
+    }, logoId ? INTRO_NARRATION_DELAY_SECONDS * 1000 : includeIntroRef.current ? fallbackDelay : 0);
   }, [playIntroSheen]);
 
   // ─── Audio Play with 10-sec countdown (for locked/presentation mode) ────
@@ -3010,6 +3105,7 @@ export default function LessonCanvas({
   }, [globalAudioFileName, togglePresentation, ensureRegionsQueued, resetNarrationPlayback, startNarrationAfterIntro]);
 
   const pauseGlobalAudio = useCallback(() => {
+    finishAudioGap();
     resetIntroPlayback();
     if (audioCountdownRef.current) {
       clearInterval(audioCountdownRef.current);
@@ -3022,7 +3118,7 @@ export default function LessonCanvas({
       isAudioDrivenRef.current = false;
     }
     if (bgMusicRef.current) bgMusicRef.current.pause();
-  }, [resetIntroPlayback]);
+  }, [resetIntroPlayback, finishAudioGap]);
 
   // ─── Build save data helper ──────────────────────────────────────────────
   const buildSaveData = useCallback((): LessonCanvasData => {
@@ -3065,8 +3161,10 @@ export default function LessonCanvas({
       roughMode: roughMode || undefined,
       canvasMode: canvasMode !== 'main' ? canvasMode : undefined,
       helperShapeIds: helperShapeIds.size > 0 ? [...helperShapeIds] : undefined,
-      excludedPages: excludedPages.size > 0 ? [...excludedPages] : undefined,
+      excludedPages: manuallyExcludedPages.size > 0 ? [...manuallyExcludedPages] : undefined,
+      includeIntro,
       globalAudioFile: globalAudioFileName || undefined,
+      audioSyncGap: audioSyncGap || undefined,
       globalAudioDurations: Object.keys(globalAudioDurations).length > 0 ? globalAudioDurations : undefined,
       laserStrokes: Object.keys(laserStrokes).length > 0 ? laserStrokes : undefined,
       laserTimings: Object.keys(laserTimings).length > 0 ? laserTimings : undefined,
@@ -3077,7 +3175,7 @@ export default function LessonCanvas({
       highlightRegions: highlightRegions.length > 0 ? highlightRegions : undefined,
       pointerArrows: pointerArrows.length > 0 ? pointerArrows : undefined,
     };
-  }, [editor, snapshot, topicSlug, subtopicSlug, subtopicTitle, animationSteps, subTopicLabels, sidebarTitle, shapeAnimations, diagramData, initialData, pageTopics, pageSubtitles, pageTopicColors, pageSubtitleColors, pageTopicBorderColors, pageSubtitleBorderColors, pageTopicAnimations, pageSubtitleAnimations, pageTopicModes, pageSubtitleModes, bwMode, roughMode, canvasMode, helperShapeIds, guideBordersMap, guideCountMap, guideCustomH, imageGlowColors, excludedPages, globalAudioFileName, globalAudioDurations, laserStrokes, laserTimings, showSidebar, pageTopicVisible, pageSubtitleVisible, canvasSplitEnabled, highlightRegions, pointerArrows]);
+  }, [editor, snapshot, topicSlug, subtopicSlug, subtopicTitle, animationSteps, subTopicLabels, sidebarTitle, shapeAnimations, diagramData, initialData, pageTopics, pageSubtitles, pageTopicColors, pageSubtitleColors, pageTopicBorderColors, pageSubtitleBorderColors, pageTopicAnimations, pageSubtitleAnimations, pageTopicModes, pageSubtitleModes, bwMode, roughMode, canvasMode, helperShapeIds, guideBordersMap, guideCountMap, guideCustomH, imageGlowColors, manuallyExcludedPages, includeIntro, globalAudioFileName, audioSyncGap, globalAudioDurations, laserStrokes, laserTimings, showSidebar, pageTopicVisible, pageSubtitleVisible, canvasSplitEnabled, highlightRegions, pointerArrows]);
 
 
   // Auto-save to disk via Vite plugin — interval-based for reliability
@@ -3168,8 +3266,10 @@ export default function LessonCanvas({
       roughMode: roughModeRef.current || undefined,
       canvasMode: canvasModeRef.current !== 'main' ? canvasModeRef.current : undefined,
       helperShapeIds: helperShapeIdsRef.current.size > 0 ? [...helperShapeIdsRef.current] : undefined,
-      excludedPages: excludedPagesRef.current.size > 0 ? [...excludedPagesRef.current] : undefined,
+      excludedPages: manuallyExcludedPagesRef.current.size > 0 ? [...manuallyExcludedPagesRef.current] : undefined,
+      includeIntro: includeIntroRef.current,
       globalAudioFile: globalAudioFileNameRef.current || undefined,
+      audioSyncGap: audioSyncGapRef.current || undefined,
       globalAudioDurations: Object.keys(globalAudioDurationsRef.current).length > 0 ? globalAudioDurationsRef.current : undefined,
       laserStrokes: Object.keys(laserStrokesRef.current).length > 0 ? laserStrokesRef.current : undefined,
       laserTimings: Object.keys(laserTimingsRef.current).length > 0 ? laserTimingsRef.current : undefined,
@@ -3511,6 +3611,7 @@ export default function LessonCanvas({
   // Lock / Unlock
   const toggleLock = useCallback(() => {
     if (!editor || !canvasReadyRef.current) return;
+    finishAudioGap();
     if (isLocked) {
       resetIntroPlayback();
       document.querySelectorAll('style#editor-ready-hide, style#page-switch-hide, style#page-jump-hide').forEach(style => style.remove());
@@ -3603,7 +3704,7 @@ export default function LessonCanvas({
       }
 
       // Switch to the first step's page so presentation starts from the beginning
-      const stepsToUse = sortedSteps;
+      const stepsToUse = sortedSteps.filter(step => !excludedPagesRef.current.has(step.pageId || ''));
       if (stepsToUse.length > 0 && stepsToUse[0].pageId) {
         const firstStepPageId = stepsToUse[0].pageId;
         if ((editor.getCurrentPageId() as string) !== firstStepPageId) {
@@ -3640,7 +3741,7 @@ export default function LessonCanvas({
       setShowGlobalTimeline(false);
       // Do NOT auto-play audio — user clicks Play button manually
     }
-  }, [isLocked, editor, animationSteps, applyAnimationState, stopStepAudio, resetIntroPlayback, restoreAudioSyncView]);
+  }, [isLocked, editor, animationSteps, applyAnimationState, stopStepAudio, resetIntroPlayback, restoreAudioSyncView, finishAudioGap]);
 
   // Camera nudge — only for completely off-screen elements
   const ensureShapesVisible = useCallback((shapeIds: string[]) => {
@@ -3690,7 +3791,7 @@ export default function LessonCanvas({
 
   const goNext = useCallback(() => {
     if (!editor || !isLocked || !ensureRegionsQueued()) return;
-    if (narrationStartTimer.current !== null) return;
+    if (narrationStartTimer.current !== null || audioGapHold.current) return;
     if (currentStep === -1 && !globalAudioPlayingRef.current && editor.getCurrentPage().meta.introPage === true &&
         !excludedPagesRef.current.has(editor.getCurrentPageId())) {
       const logoId = getIntroLogoEffectId(editor);
@@ -4197,7 +4298,7 @@ export default function LessonCanvas({
 
   const goPrevious = useCallback(() => {
     if (!editor || !isLocked || !ensureRegionsQueued()) return;
-    if (narrationStartTimer.current !== null) return;
+    if (narrationStartTimer.current !== null || audioGapHold.current) return;
 
     const pid = editor.getCurrentPageId() as string;
     const tMode = pageTopicModesRef.current[pid];
@@ -4352,7 +4453,7 @@ export default function LessonCanvas({
 
   // Jump to the first step of a specific page (for testing)
   const jumpToPage = useCallback((pageId: string) => {
-    if (!editor || !isLocked) return;
+    if (!editor || !isLocked || audioGapHold.current) return;
     stopStepAudio();
 
     // Find the first step of this page
@@ -4452,7 +4553,7 @@ export default function LessonCanvas({
       // Build goNextTimes from camera lock audioStartTime values
       // Each camera group = one goNext() call. Virtual topic/subtitle goNext calls
       // are also needed (they fire before the camera group goNext).
-      const pages = editorRef.current?.getPages() || [];
+      const pages = editorRef.current?.getPages().filter(page => includeIntroRef.current || !page.meta.introPage) ?? [];
       const pageIdsList = pages.map(p => p.id as string);
       const goNextTimes: number[] = [];
 
@@ -4517,7 +4618,7 @@ export default function LessonCanvas({
     // ─── NON-ROUGH MODE: use cumulative step durations (existing behavior) ──
     const durations = globalAudioDurationsRef.current;
 
-    const pages = editorRef.current?.getPages() || [];
+    const pages = editorRef.current?.getPages().filter(page => includeIntroRef.current || !page.meta.introPage) ?? [];
     const pageIdsList = pages.map(p => p.id as string);
 
     const goNextTimes = computeGoNextTimes({
@@ -5562,9 +5663,17 @@ export default function LessonCanvas({
       reader.onload = (ev) => {
         try {
           const data = JSON.parse(ev.target?.result as string) as LessonCanvasData;
+          setAudioSyncGap(normalizeAudioSyncGap(data.audioSyncGap));
+          includeIntroRef.current = data.includeIntro === true;
+          setIncludeIntro(includeIntroRef.current);
           if (data.snapshot && editor) {
             loadSnapshot(editor.store, data.snapshot as Parameters<typeof loadSnapshot>[1]);
             knownPageIdsRef.current = new Set(editor.getPages().map(page => page.id));
+            trackIntroPages(editor);
+            if (!includeIntroRef.current && editor.getCurrentPage().meta.introPage) {
+              const content = editor.getPages().find(page => !page.meta.introPage);
+              if (content) editor.setCurrentPage(content.id);
+            }
           }
           setSceneLayout(data.sceneLayout ?? false);
           setActiveGuideMap(data.activeGuideMap || {});
@@ -5575,6 +5684,7 @@ export default function LessonCanvas({
           if (steps) setAnimationSteps(steps);
           setHighlightRegions(data.highlightRegions ?? []);
           setBrushMode(null);
+          setQueuedStrokeHistory([]);
           queueUndo.current = [];
           queueRedo.current = [];
           setShowQueueReview(false);
@@ -5602,10 +5712,10 @@ export default function LessonCanvas({
       reader.readAsText(file);
     };
     input.click();
-  }, [editor]);
+  }, [editor, trackIntroPages]);
 
   const getIntroAudioStarts = useCallback(() => {
-    const entries = computeTimedEntries({ steps: animationSteps, pageIds: editor?.getPages().map(page => page.id as string) || [], durations: globalAudioDurations,
+    const entries = computeTimedEntries({ steps: animationSteps, pageIds: editor?.getPages().filter(page => includeIntro || !page.meta.introPage).map(page => page.id) ?? [], durations: globalAudioDurations,
       pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes });
     const times = new Map(entries.map(entry => [entry.id, entry.start]));
     if (roughMode) {
@@ -5613,8 +5723,11 @@ export default function LessonCanvas({
       for (const step of animationSteps) { if (step.cameraPosition) start = step.audioStartTime ?? start; times.set(step.id, start); }
     }
     return times;
-  }, [editor, animationSteps, globalAudioDurations, pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes, roughMode]);
-  const introPlayback = useIntroPlayback({ locked: isLocked, steps: animationSteps, currentStep, audioPlaying: globalAudioPlaying, audioRef: globalAudioRef, getAudioStarts: getIntroAudioStarts, sheen: introSheen });
+  }, [editor, animationSteps, globalAudioDurations, pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes, roughMode, includeIntro]);
+  const introPlayback = useIntroPlayback({
+    locked: isLocked && includeIntro, steps: animationSteps, currentStep, audioPlaying: globalAudioPlaying,
+    audioRef: globalAudioRef, getAudioStarts: getIntroAudioStarts, sheen: introSheen, excludedPages,
+  });
   const addQueueDraft = (region: HighlightRegion) => {
     setBrushError('');
     queueUndo.current.push(region.id);
@@ -5663,18 +5776,36 @@ export default function LessonCanvas({
     }
     animationStepsRef.current = updated;
     setAnimationSteps(updated);
+    setQueuedStrokeHistory(history => [...history, { regionId: currentRegion.id, stepId }]);
     setQueueChoiceIds([]);
     markDirty();
   };
 
+  const undoQueuedStroke = () => {
+    if (isLocked || !latestQueuedStroke) return;
+    const { stepId, regionId } = latestQueuedStroke;
+    const region = highlightRegionsRef.current.find(candidate => candidate.id === regionId);
+    const steps = animationStepsRef.current;
+    if (!region || region.stepId !== stepId || !matchesQueuedRegionStep(region, steps.find(step => step.id === stepId))) return;
+    // The shared card is removed while the existing region becomes pending again.
+    const updated = steps.filter(step => step.id !== stepId);
+    animationStepsRef.current = updated;
+    setAnimationSteps(updated);
+    setQueuedStrokeHistory(history => history.filter(entry => entry.stepId !== stepId));
+    setQueueChoiceIds([]);
+    clearRemovedStrokeCard(stepId);
+    markDirty();
+  };
+
   const queueChoices = !isLocked && brushMode === 'queue' && queueChoiceIds.length
-    ? pendingRegions.filter(region => region.pageId === editor?.getCurrentPageId() && queueChoiceIds.includes(region.id))
+    ? visiblePendingRegions.filter(region => region.pageId === editor?.getCurrentPageId() && queueChoiceIds.includes(region.id))
     : [];
   const showDrawingHistory = !isLocked && (brushMode === 'draw-highlight' || freehandMaskDrawing === 'glow' || freehandMaskDrawing === 'swipe-no-blur');
   const pagesInOverlay = sceneLayout || !showSidebar;
   const pagesPanel = (
     <PagePanel
       editor={editor}
+      includeIntro={includeIntro}
       onPageCreated={pageId => knownPageIdsRef.current.add(pageId)}
       isLocked={isLocked}
       onShowTopics={pagesInOverlay ? undefined : () => setSidebarCollapsed(false)}
@@ -5709,6 +5840,52 @@ export default function LessonCanvas({
     </div>
   );
 
+  const brushControlsLabel = brushMode === 'draw-highlight' ? 'Brush Highlight controls'
+    : brushMode === 'queue' ? 'Queue Strokes controls' : undefined;
+  const canFitSelectedImage = brushMode !== 'queue' && selectedShapeIds.length === 1
+    && editor?.getShape(selectedShapeIds[0] as TLShapeId)?.type === 'image';
+  const strokeHistoryControls = (
+    <div role="group" aria-label="Stroke history" className="flex shrink-0 items-center gap-1">
+      <button type="button" aria-label="Undo stroke" title="Undo stroke"
+        disabled={!findQueueDraftHistory(false, true)} onClick={() => applyQueueDraftHistory(false, true)}
+        className="grid h-7 w-7 place-items-center rounded-lg border border-blue-500/20 bg-[#101214] text-blue-300 enabled:hover:bg-blue-500/15 disabled:opacity-40">
+        <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      <button type="button" aria-label="Redo stroke" title="Redo stroke"
+        disabled={!findQueueDraftHistory(true, true)} onClick={() => applyQueueDraftHistory(true, true)}
+        className="grid h-7 w-7 place-items-center rounded-lg border border-blue-500/20 bg-[#101214] text-blue-300 enabled:hover:bg-blue-500/15 disabled:opacity-40">
+        <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+    </div>
+  );
+  const strokeQueueControls = (
+    <>
+      {(visiblePendingRegions.length > 0 || brushMode === 'queue' || latestQueuedStroke) && (
+        <button type="button" aria-pressed={brushMode === 'queue'} data-tool="queuebrush"
+          onClick={() => setCanvasTool(brushMode === 'queue' ? null : 'queue')}
+          className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${brushMode === 'queue' ? 'bg-amber-500/20 border-amber-400 text-amber-100' : 'bg-[#101214] border-amber-500/30 text-amber-200'}`}>
+          Queue strokes ({visiblePendingRegions.length})
+        </button>
+      )}
+      {brushMode === 'queue' && (
+        <button type="button" aria-label="Undo queued stroke" title="Return the last added stroke to the queue"
+          disabled={!latestQueuedStroke} onClick={undoQueuedStroke}
+          className="flex shrink-0 items-center gap-1 rounded-lg border border-amber-500/30 bg-[#101214] px-2 py-1.5 text-xs text-amber-200 disabled:opacity-40">
+          <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+          Undo
+        </button>
+      )}
+      {(highlightRegions.some(region => getRegionSoundEnabled(region) !== undefined)
+        || !visiblePendingRegions.length && queuedRegionStepIds.size > 0) && (
+        <button type="button" data-tool="editbrush" aria-pressed={brushMode === 'edit'}
+          onClick={() => setCanvasTool(brushMode === 'edit' ? null : 'edit')}
+          className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${brushMode === 'edit' ? 'bg-red-500/20 border-red-400 text-red-100' : 'bg-[#101214] border-blue-500/20 text-blue-300'}`}>
+          Edit strokes
+        </button>
+      )}
+    </>
+  );
+
   const audioSyncStep = audioSyncVisible && audioSyncCardId ? animationSteps[stepIndexById.get(audioSyncCardId) ?? -1] : undefined;
   const audioSyncPageId = editor && audioSyncStep ? getAudioSyncPage(editor, audioSyncStep, highlightRegions, pointerArrows) : undefined;
   const previewPageId = editor?.getCurrentPageId();
@@ -5734,7 +5911,7 @@ export default function LessonCanvas({
     setHighlightedStepId(stepId);
     setStrokeRevealRequest({ stepId, timeline: 'main' });
   };
-  const audioSyncPages = audioSyncVisible ? editor?.getPages() : undefined;
+  const audioSyncPages = audioSyncVisible ? editor?.getPages().filter(page => includeIntro || !page.meta.introPage) : undefined;
   const audioSyncOtherPage = audioSyncPages && audioSyncPageId && audioSyncPageId !== previewPageId
     ? audioSyncPages.find(page => page.id === audioSyncPageId) : undefined;
   const audioSyncBounds = editor && previewPageId && audioSyncStep && !audioSyncOtherPage
@@ -5750,6 +5927,32 @@ export default function LessonCanvas({
   );
   const previewGuideX = previewGuide ? previewGuide.x : 0;
   const previewGuideY = previewGuide ? previewGuide.y : 0;
+  const toggleIntro = () => {
+    if (!editor || isLocked || !canvasReady) return;
+    const next = !includeIntro;
+    leaveCanvasTool();
+    restoreAudioSyncView(editor);
+    let targetPageId: ReturnType<Editor['getCurrentPageId']> | null = null;
+    if (next) {
+      editor.run(() => {
+        targetPageId = prepareCanvasIntro(editor);
+        knownPageIdsRef.current = new Set(editor.getPages().map(page => page.id));
+      }, { history: 'ignore' });
+      if (!targetPageId) return;
+    } else if (editor.getCurrentPage().meta.introPage) {
+      targetPageId = editor.getPages().find(page => !page.meta.introPage)?.id ?? null;
+    }
+    includeIntroRef.current = next;
+    setIncludeIntro(next);
+    setAudioSyncCardId(null);
+    setStrokeRevealRequest(null);
+    if (targetPageId) {
+      editor.setCurrentPage(targetPageId);
+      const guide = getActiveGuideForPage(targetPageId);
+      setSceneCamera(editor, { x: -guide.x, y: -guide.y, z: sceneLayout ? 1 : 0.75 }, { force: true });
+    }
+    markDirty();
+  };
   const resetCanvasZoom = () => {
     if (!editor || globalAudioPlaying || audioCountdown !== null) return;
     const guide = previewGuide || getActiveGuideForPage(editor.getCurrentPageId());
@@ -5767,7 +5970,7 @@ export default function LessonCanvas({
     }
     const current = editor.getCamera();
     setTldrawCamera(previous => previous?.x === current.x && previous.y === current.y && previous.z === current.z ? previous : current);
-  }, [audioSyncDocked, editor, previewPageId, previewGuideX, previewGuideY, restoreAudioSyncView]);
+  }, [audioSyncDocked, editor, previewPageId, previewGuideX, previewGuideY, restoreAudioSyncView, includeIntro]);
 
   const audioSyncTimeline = audioSyncVisible && (
     <GlobalAudioTimeline
@@ -5778,6 +5981,8 @@ export default function LessonCanvas({
       hiddenShapeIds={roughMode ? undefined : helperShapeIds}
       audioDurations={globalAudioDurations}
       onDurationsChange={durations => { setGlobalAudioDurations(durations); markDirty(); }}
+      gap={audioSyncGap}
+      onGapChange={seconds => { setAudioSyncGap(normalizeAudioSyncGap(seconds)); markDirty(); }}
       audioFileUrl={globalAudioUrl}
       onAudioFileChange={handleGlobalAudioFileChange}
       isPlaying={globalAudioPlaying}
@@ -5786,6 +5991,7 @@ export default function LessonCanvas({
       duration={globalAudioDuration}
       onSeek={handleGlobalAudioSeek}
       editor={editor}
+      includeIntro={includeIntro}
       diagramData={diagramData}
       selectedShapeIds={selectedShapeIds}
       selectedCardId={audioSyncCardId}
@@ -5852,7 +6058,7 @@ export default function LessonCanvas({
       )}
       {/* Dynamic style to hide toggled-off toolbar buttons */}
       {hiddenTools.size > 0 && (
-        <style>{[...hiddenTools].map(id => `[data-tool="${id}"] { display: none !important; }`).join('\n')}</style>
+        <style>{[...hiddenTools].filter(id => !OPT_IN_TOOLBAR_TOOLS.has(id)).map(id => `[data-tool="${id}"] { display: none !important; }`).join('\n')}</style>
       )}
       {/* 16:9 Recording Guide — visible only in presenting mode before first step */}
       <RecordingGuide visible={!sceneLayout && isPresenting && isLocked && currentStep === -1 && revealedTopicPages.size === 0 && !(roughMode && audioNotesMode && canvasSplitEnabled) && !quickPlay} />
@@ -5885,7 +6091,18 @@ export default function LessonCanvas({
           )}
         </div>
 
-        <ScrollableToolbar className={isLocked ? 'ml-auto' : 'flex-1'}>
+        <ScrollableToolbar className={isLocked ? 'ml-auto' : 'flex-1'}
+          revealSelector={brushControlsLabel ? `[aria-label="${brushControlsLabel}"]` : undefined}>
+          {!isLocked && !showPublicCanvas && (
+            <button type="button" role="switch" aria-checked={includeIntro}
+              disabled={!canvasReady} onClick={toggleIntro}
+              className={`flex shrink-0 touch-manipulation items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-40 ${includeIntro ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200' : 'border-blue-500/20 bg-[#101214] text-slate-300'}`}>
+              Include Intro
+              <span aria-hidden="true" className={`relative h-3 w-6 rounded-full ${includeIntro ? 'bg-cyan-600' : 'bg-slate-700'}`}>
+                <span className={`absolute top-0.5 h-2 w-2 rounded-full bg-white transition-transform ${includeIntro ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+              </span>
+            </button>
+          )}
           {/* Step counter (locked) — hidden when audio auto-play in fullscreen */}
           {isLocked && animationSteps.length > 0 && !(isPresenting && (globalAudioPlaying || audioCountdown !== null)) && (
             <div className={`flex items-center gap-1.5 flex-shrink-0 ${!hideLockButton ? 'mr-2' : ''}`}>
@@ -6016,8 +6233,8 @@ export default function LessonCanvas({
                     {toolbarPreferencesError && <p role="alert" className="text-[10px] text-amber-300 px-2 py-1 max-w-[240px]">{toolbarPreferencesError}</p>}
                     {TOOLBAR_TOOLS.map(tool => (
                       <label key={tool.id} className="flex items-center gap-2 px-2 py-1 hover:bg-white/[0.04] rounded cursor-pointer">
-                        <input type="checkbox" disabled={!toolbarPreferencesReady} checked={!hiddenTools.has(tool.id)} onChange={() => toggleTool(tool.id)} className="w-2.5 h-2.5 accent-blue-500 cursor-pointer" />
-                        <span className={`text-[10px] ${hiddenTools.has(tool.id) ? 'text-slate-600 line-through' : 'text-slate-300'}`}>{tool.label}</span>
+                        <input type="checkbox" value={tool.id} disabled={!toolbarPreferencesReady} checked={toolbarToolEnabled(tool.id)} onChange={() => toggleTool(OPT_IN_TOOLBAR_TOOLS.has(tool.id) ? `show-${tool.id}` : tool.id)} className="w-2.5 h-2.5 accent-blue-500 cursor-pointer" />
+                        <span className={`text-[10px] ${toolbarToolEnabled(tool.id) ? 'text-slate-300' : 'text-slate-600 line-through'}`}>{tool.label}</span>
                       </label>
                     ))}
                   </PanelScrollArea>
@@ -6598,37 +6815,12 @@ export default function LessonCanvas({
                   onClick={() => setCanvasTool(brushMode === 'draw-highlight' ? null : 'draw-highlight')}
                   className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${brushMode === 'draw-highlight' ? 'bg-blue-600 text-white border-blue-400' : 'bg-[#101214] text-blue-300 border-blue-500/20'}`}
                 >{BRUSH_HIGHLIGHT_LABEL}</button>
-                {showDrawingHistory && (
-                  <div role="group" aria-label="Stroke history" className="flex shrink-0 items-center gap-1">
-                    <button type="button" aria-label="Undo stroke" title="Undo stroke"
-                      disabled={!findQueueDraftHistory(false, true)} onClick={() => applyQueueDraftHistory(false, true)}
-                      className="grid h-7 w-7 place-items-center rounded-lg border border-blue-500/20 bg-[#101214] text-blue-300 enabled:hover:bg-blue-500/15 disabled:opacity-40">
-                      <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                    <button type="button" aria-label="Redo stroke" title="Redo stroke"
-                      disabled={!findQueueDraftHistory(true, true)} onClick={() => applyQueueDraftHistory(true, true)}
-                      className="grid h-7 w-7 place-items-center rounded-lg border border-blue-500/20 bg-[#101214] text-blue-300 enabled:hover:bg-blue-500/15 disabled:opacity-40">
-                      <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-                )}
-                {brushDrawing && <BrushSizePicker size={brushDiameter} onChange={setBrushDiameter} />}
-                {brushDrawing && brushMode === 'draw-highlight' && highlightPalette}
-                {(pendingRegions.length > 0 || brushMode === 'queue') && (
-                  <button type="button" aria-pressed={brushMode === 'queue'} data-tool="queuebrush"
-                    onClick={() => setCanvasTool(brushMode === 'queue' ? null : 'queue')}
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${brushMode === 'queue' ? 'bg-amber-500/20 border-amber-400 text-amber-100' : 'bg-[#101214] border-amber-500/30 text-amber-200'}`}>
-                    Queue strokes ({pendingRegions.length})
-                  </button>
-                )}
-                {(highlightRegions.some(region => getRegionSoundEnabled(region) !== undefined)
-                  || !pendingRegions.length && queuedRegionStepIds.size > 0) && (
-                  <button type="button" data-tool="editbrush" aria-pressed={brushMode === 'edit'}
-                    onClick={() => setCanvasTool(brushMode === 'edit' ? null : 'edit')}
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${brushMode === 'edit' ? 'bg-red-500/20 border-red-400 text-red-100' : 'bg-[#101214] border-blue-500/20 text-blue-300'}`}>
-                    Edit strokes
-                  </button>
-                )}
+                <div role={brushControlsLabel ? 'group' : undefined} aria-label={brushControlsLabel} className="flex shrink-0 items-center gap-1.5">
+                  {showDrawingHistory && strokeHistoryControls}
+                  {brushDrawing && <BrushSizePicker size={brushDiameter} onChange={setBrushDiameter} />}
+                  {brushMode === 'draw-highlight' && highlightPalette}
+                  {strokeQueueControls}
+                </div>
               </div>
             )}
             {/* Pointer Arrow — highlight mode only */}
@@ -6767,6 +6959,47 @@ export default function LessonCanvas({
             )}
             </>
           )}
+          {sceneLayout && !showPublicCanvas && !isLocked && toolbarToolEnabled('sceneguide') && (
+            <select
+              data-tool="sceneguide" aria-label="Active scene guide"
+              value={activeGuideIndex}
+              disabled={!editor}
+              onChange={event => selectSceneGuide(Number(event.target.value))}
+              className="ml-2 px-2 py-2 rounded-lg text-xs text-amber-200 bg-[#101214] border border-amber-400/40 flex-shrink-0"
+              title="Select the guide to preview and fit images into"
+            >
+              {Array.from({ length: getGuideCountForPage(currentGuidePageId) }, (_, index) => (
+                <option key={index} value={index}>Guide {index + 1}</option>
+              ))}
+            </select>
+          )}
+          {sceneLayout && !showPublicCanvas && !isLocked && toolbarToolEnabled('fitimage') && (
+            <button
+              type="button"
+              data-tool="fitimage"
+              aria-label={`Fit image to Guide ${activeGuideIndex + 1}`}
+              title={canFitSelectedImage ? `Fit the selected image inside Guide ${activeGuideIndex + 1}` : 'Select an image to fit it to the guide'}
+              disabled={!canFitSelectedImage}
+              onClick={fitSelectedImage}
+              className="ml-2 flex shrink-0 touch-manipulation items-center gap-1 rounded-lg border border-cyan-500/40 bg-[#101214] px-2 py-2 text-xs font-medium text-cyan-200 enabled:hover:border-cyan-300 disabled:opacity-40 sm:px-3"
+            >
+              <Frame className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Fit Image</span>
+            </button>
+          )}
+          {!showPublicCanvas && toolbarToolEnabled('resetzoom') && (
+            <button
+              type="button"
+              data-tool="resetzoom" aria-label="Reset zoom"
+              title="Reset canvas zoom and center the current guide"
+              disabled={!canvasReady || globalAudioPlaying || audioCountdown !== null}
+              onClick={resetCanvasZoom}
+              className="ml-2 flex shrink-0 touch-manipulation items-center gap-1.5 rounded-lg border border-blue-500/30 bg-[#101214] px-2 py-2 text-xs font-medium text-blue-300 hover:border-blue-400/40 disabled:opacity-40 sm:px-3"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Reset Zoom</span>
+            </button>
+          )}
         </ScrollableToolbar>
 
         {isLocked && <button
@@ -6800,20 +7033,6 @@ export default function LessonCanvas({
         >
           <Frame className="w-3.5 h-3.5" />16:9 Scene
         </button>
-        {sceneLayout && !showPublicCanvas && !isLocked && (
-          <select
-            data-tool="sceneguide" aria-label="Active scene guide"
-            value={activeGuideIndex}
-            disabled={!editor}
-            onChange={event => selectSceneGuide(Number(event.target.value))}
-            className="ml-2 px-2 py-2 rounded-lg text-xs text-amber-200 bg-[#101214] border border-amber-400/40 flex-shrink-0"
-            title="Select the guide to preview and fit images into"
-          >
-            {Array.from({ length: getGuideCountForPage(currentGuidePageId) }, (_, index) => (
-              <option key={index} value={index}>Guide {index + 1}</option>
-            ))}
-          </select>
-        )}
         {!isLocked && !showPublicCanvas && pagesInOverlay && (
           <button
             type="button"
@@ -6826,19 +7045,6 @@ export default function LessonCanvas({
           </button>
         )}
         {/* Present and Lock/Unlock sit outside the scrollable toolbar. */}
-        {!showPublicCanvas && (
-          <button
-            type="button"
-            aria-label="Reset zoom"
-            title="Reset canvas zoom and center the current guide"
-            disabled={!canvasReady || globalAudioPlaying || audioCountdown !== null}
-            onClick={resetCanvasZoom}
-            className="ml-2 flex shrink-0 touch-manipulation items-center gap-1.5 rounded-lg border border-blue-500/30 bg-[#101214] px-2 py-2 text-xs font-medium text-blue-300 hover:border-blue-400/40 disabled:opacity-40 sm:px-3"
-          >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Reset Zoom</span>
-          </button>
-        )}
         {isLocked && !showPublicCanvas && (
           <button type="button" onClick={togglePresentation} aria-label="Present" title="Present"
             className="ml-2 flex shrink-0 items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2 py-2 text-xs font-medium text-blue-300 hover:bg-blue-500/20 sm:px-3">
@@ -6896,14 +7102,14 @@ export default function LessonCanvas({
           <button type="button" onClick={() => setQueueChoiceIds([])} className="mt-2 underline">Cancel</button>
         </aside>
       )}
-      {(brushError || (showQueueReview && pendingRegions.length > 0)) && (
+      {(brushError || (showQueueReview && visiblePendingRegions.length > 0)) && (
         <aside role="alert" className="absolute right-3 top-3 z-[60] max-w-xs rounded-lg border border-amber-500/40 bg-[#141018] p-3 text-xs text-amber-100 shadow-xl">
-          {showQueueReview && pendingRegions.length > 0 ? (
+          {showQueueReview && visiblePendingRegions.length > 0 ? (
             <>
-              <p>{getPendingQueueMessage(pendingRegions)}</p>
+              <p>{getPendingQueueMessage(visiblePendingRegions)}</p>
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {editor?.getPages().map((page, index) => {
-                  const count = pendingRegions.filter(region => region.pageId === page.id).length;
+                  const count = visiblePendingRegions.filter(region => region.pageId === page.id).length;
                   if (!count) return null;
                   return <button key={page.id} type="button"
                     onClick={() => {
@@ -7121,7 +7327,11 @@ export default function LessonCanvas({
           }}>
             <div id="canvas-export-area" className="absolute inset-0" inert={audioSyncDocked || undefined} onClick={() => { setEditingHighlightId(null); setEditingArrowId(null); setHighlightedStepId(null); setStrokeRevealRequest(null); }}>
           {/* tldraw canvas — always visible */}
-          <div className={`w-full h-full ${isLocked ? 'canvas-locked' : ''} ${!isLocked && !showAnimBar ? 'hide-style-panel' : ''} ${showGlobalTimeline ? 'hide-tldraw-toolbar' : ''} ${hideCanvasEditingToolbar ? 'hide-canvas-editing-toolbar' : ''} ${drawingSwipeMask ? 'hide-canvas-zoom' : ''} ${canvasReady ? 'opacity-100' : 'opacity-0'} transition-opacity duration-150`} style={(highlightDrawing || maskDrawing || freehandMaskDrawing || brushDrawing) ? { pointerEvents: 'none', willChange: 'auto' } : undefined}>
+          <div onPointerDownCapture={brushMode === 'queue' && !isLocked ? event => {
+              event.preventDefault();
+              event.stopPropagation();
+            } : undefined}
+            className={`w-full h-full ${isLocked ? 'canvas-locked' : ''} ${!isLocked && !showAnimBar ? 'hide-style-panel' : ''} ${showGlobalTimeline ? 'hide-tldraw-toolbar' : ''} ${hideCanvasEditingToolbar ? 'hide-canvas-editing-toolbar' : ''} ${drawingSwipeMask ? 'hide-canvas-zoom' : ''} ${canvasReady ? 'opacity-100' : 'opacity-0'} transition-opacity duration-150`} style={(highlightDrawing || maskDrawing || freehandMaskDrawing || brushDrawing) ? { pointerEvents: 'none', willChange: 'auto' } : undefined}>
             <CanvasEditor
               snapshot={snapshot}
               introPlayback={introPlayback}
@@ -7331,7 +7541,7 @@ export default function LessonCanvas({
                   const canQueue = isPending && !isLocked && brushMode === 'queue';
                   const editingStrokes = !isLocked && brushMode === 'edit';
                   const canRecolor = editingStrokes && region.type === 'highlight' && !!region.brush;
-                  const canDelete = editingStrokes && usesRegionQueue(region) && !pendingRegions.length;
+                  const canDelete = editingStrokes && usesRegionQueue(region) && !visiblePendingRegions.length;
                   const soundEnabled = getRegionSoundEnabled(region);
                   const canEditSound = editingStrokes && soundEnabled !== undefined;
                   const canEditStroke = canEditSound || canDelete;
@@ -7397,7 +7607,7 @@ export default function LessonCanvas({
                     const left = imageScreenBounds.left + bounds.left * imageScreenBounds.width;
                     const top = imageScreenBounds.top + bounds.top * imageScreenBounds.height;
                     const below = imageScreenBounds.top + bounds.bottom * imageScreenBounds.height + 8;
-                    const menuHeight = canRecolor ? 94 : canDelete ? 72 : 42;
+                    const menuHeight = canRecolor ? 118 : canDelete ? 72 : 42;
                     palettePosition = {
                       left: Math.max(4, Math.min(left, viewport.width - 216)),
                       top: Math.max(4, Math.min(top >= menuHeight ? top - menuHeight : below, viewport.height - menuHeight)),
@@ -7418,7 +7628,7 @@ export default function LessonCanvas({
                           {...imageScreenBounds} zIndex={PAINT_MASK_LAYER}
                         />
                       ) : brushHighlight ? (
-                        <LiveBrushHighlight brush={brushHighlight} color={region.color} regionId={region.id} {...imageScreenBounds}
+                        <LiveBrushHighlight brush={brushHighlight} color={region.color} noSwipe={region.noSwipe} regionId={region.id} {...imageScreenBounds}
                           clock={regionClock} locked={isLocked} revealed={stepIdx >= 0 && stepIdx < currentStep}
                           zIndex={99990}
                           className={isRegionHighlighted ? 'region-highlighted' : undefined}
@@ -7563,15 +7773,17 @@ export default function LessonCanvas({
                               aria-pressed={region.color === hexToRgba(c.hex, 0.55)}
                             />
                           ))}
-                          {showStrokeMenu && (
-                            <label className="flex w-full cursor-pointer items-center justify-between gap-2 px-2 py-1 text-xs text-slate-200">
-                              Sound effect
+                          {showStrokeMenu && (['soundEnabled', 'noSwipe'] as const).map(setting => (
+                            (setting === 'soundEnabled' || canRecolor) && <label key={setting} className="flex w-full cursor-pointer items-center justify-between gap-2 px-2 py-1 text-xs text-slate-200">
+                              {setting === 'soundEnabled' ? 'Sound effect' : 'No Swipe'}
                               <span className="relative inline-flex h-4 w-7 shrink-0">
-                                <input type="checkbox" role="switch" checked={soundEnabled} className="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
+                                <input type="checkbox" role="switch" name={setting}
+                                  checked={setting === 'soundEnabled' ? soundEnabled : region.noSwipe ?? false}
+                                  className="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
                                   onChange={event => {
-                                    const soundEnabled = event.currentTarget.checked;
+                                    const checked = event.currentTarget.checked;
                                     highlightRegionsRef.current = highlightRegionsRef.current.map(candidate =>
-                                      candidate.id === region.id ? { ...candidate, soundEnabled } : candidate);
+                                      candidate.id === region.id ? { ...candidate, [setting]: checked } : candidate);
                                     setHighlightRegions(highlightRegionsRef.current);
                                     markDirty();
                                   }} />
@@ -7579,7 +7791,7 @@ export default function LessonCanvas({
                                 <span aria-hidden="true" className="absolute left-0.5 top-0.5 h-3 w-3 rounded-full bg-white transition-transform peer-checked:translate-x-3" />
                               </span>
                             </label>
-                          )}
+                          ))}
                           {showStrokeMenu ? ((canRecolor || canDelete) && (
                             <button type="button" onClick={deleteStroke} className="mt-1 w-full rounded bg-red-500/15 px-2 py-1 text-left text-xs text-red-300 hover:bg-red-500/25">
                               Delete stroke

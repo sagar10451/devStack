@@ -12,6 +12,7 @@ import { useCallback, useRef, useState, useMemo, useEffect } from 'react';
 import { Play, Pause, Trash2, ChevronDown, Minus, Plus, Upload } from 'lucide-react';
 import type { LaserStroke } from './types';
 import type { Editor } from 'tldraw';
+import { SYNC_TIME_STEP } from './audioTimingUtils';
 
 const PAGE_COLORS_HEX = [
   '#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#f43f5e', '#06b6d4', '#f97316', '#6366f1',
@@ -161,7 +162,7 @@ export default function LaserSyncTimeline({
     if (!stroke) return;
     const strokeId = stroke.id;
     const currentStart = getStartTime(strokeId, localIdx);
-    let newStart = Math.round((currentStart + delta) * 10) / 10;
+    let newStart = Math.round((currentStart + delta) * 1000) / 1000;
 
     // Floor: first stroke >= 0, others >= previous stroke's start
     if (localIdx === 0) {
@@ -184,7 +185,7 @@ export default function LaserSyncTimeline({
         const prevCardStart = newTimings[prevId] ?? getStartTime(prevId, i - 1);
         const nextCurrentStart = newTimings[nextId] ?? getStartTime(nextId, i);
         if (prevCardStart + DEFAULT_GAP > nextCurrentStart) {
-          newTimings[nextId] = Math.round((prevCardStart + DEFAULT_GAP) * 10) / 10;
+          newTimings[nextId] = Math.round((prevCardStart + DEFAULT_GAP) * 1000) / 1000;
         } else {
           break;
         }
@@ -195,7 +196,7 @@ export default function LaserSyncTimeline({
       for (let i = localIdx + 1; i < currentPageStrokes.length; i++) {
         const nextId = currentPageStrokes[i].id;
         const nextCurrentStart = newTimings[nextId] ?? getStartTime(nextId, i);
-        const shifted = Math.round((nextCurrentStart + shift) * 10) / 10;
+        const shifted = Math.round((nextCurrentStart + shift) * 1000) / 1000;
         const prevId = currentPageStrokes[i - 1].id;
         const prevCardStart = newTimings[prevId] ?? getStartTime(prevId, i - 1);
         newTimings[nextId] = Math.max(prevCardStart, shifted);
@@ -533,7 +534,8 @@ export default function LaserSyncTimeline({
 
                         {/* Minus start time */}
                         <button
-                          onClick={(e) => { e.stopPropagation(); adjustStartTime(idx, -0.5); }}
+                          type="button" aria-label="Decrease start by 250 ms"
+                          onClick={(e) => { e.stopPropagation(); adjustStartTime(idx, -SYNC_TIME_STEP); }}
                           className="flex items-center justify-center w-5 h-5 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-red-300 hover:border-red-500/30 transition-all flex-shrink-0"
                         >
                           <Minus className="w-2.5 h-2.5" />
@@ -546,7 +548,8 @@ export default function LaserSyncTimeline({
 
                         {/* Plus start time */}
                         <button
-                          onClick={(e) => { e.stopPropagation(); adjustStartTime(idx, 0.5); }}
+                          type="button" aria-label="Increase start by 250 ms"
+                          onClick={(e) => { e.stopPropagation(); adjustStartTime(idx, SYNC_TIME_STEP); }}
                           className="flex items-center justify-center w-5 h-5 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-red-300 hover:border-red-500/30 transition-all flex-shrink-0"
                         >
                           <Plus className="w-2.5 h-2.5" />
