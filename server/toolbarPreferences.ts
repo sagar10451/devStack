@@ -2,38 +2,40 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync } from '
 import { dirname } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-interface Preferences { version: 1; lessons: Record<string, string[]> }
-export function validateHiddenTools(value: unknown): string[] {
-  if (!Array.isArray(value) || value.length > 200 || value.some(id => typeof id !== 'string' || !/^[a-z][a-z0-9_-]*$/.test(id))) throw new Error('Invalid toolbar choices.');
-  return [...new Set(value)];
-}
-function validateKey(value: unknown): string {
-  if (typeof value !== 'string' || value.length > 2000) throw new Error('Invalid lesson key.');
-  const parts: unknown = JSON.parse(value);
-  if (!Array.isArray(parts) || parts.length !== 3 || parts.some(part => typeof part !== 'string')) throw new Error('Invalid lesson key.');
-  return value;
-}
-function readPreferences(path: string): Preferences {
-  if (!existsSync(path)) return { version: 1, lessons: {} };
-  const data = JSON.parse(readFileSync(path, 'utf8')) as Preferences;
-  if (data.version !== 1 || !data.lessons || typeof data.lessons !== 'object' || Array.isArray(data.lessons)) throw new Error('Invalid toolbar preferences file.');
-  return data;
+interface Preferences { version: 2; hiddenTools: string[] }
+interface LessonPreferences { version: 1; lessons: Record<string, string[]> }
+const legacySeedKey = JSON.stringify(['flowchart-notes', 'class-10/english/first-flight-prose', 'nelson-mandela']);
+
+function isPreferenceId(id: unknown): id is string {
+  return typeof id === 'string' && /^[a-z][a-z0-9_-]*$/.test(id);
 }
 
-export function loadToolbarPreferences(path: string, key: string): string[] | null {
-  validateKey(key);
-  const choices = readPreferences(path).lessons[key];
-  return choices === undefined ? null : validateHiddenTools(choices);
+function validateHiddenTools(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 200 || value.some(id => !isPreferenceId(id))) throw new Error('Invalid toolbar choices.');
+  return [...new Set(value)];
 }
-export function saveToolbarPreferences(path: string, key: string, hiddenTools: unknown) {
-  validateKey(key);
-  const choices = validateHiddenTools(hiddenTools);
-  // Read on each write so changing one lesson preserves every other lesson.
-  const data = readPreferences(path);
-  data.lessons[key] = choices;
+
+function loadToolbarPreferences(path: string): string[] {
+  if (!existsSync(path)) return [];
+  const data = JSON.parse(readFileSync(path, 'utf8')) as Preferences | LessonPreferences | null;
+  if (data?.version === 2) return validateHiddenTools(data.hiddenTools);
+  if (data?.version === 1 && data.lessons && typeof data.lessons === 'object' && !Array.isArray(data.lessons)) {
+    return validateHiddenTools(data.lessons[legacySeedKey] ?? []);
+  }
+  throw new Error('Invalid toolbar preferences file.');
+}
+
+function saveToolbarPreference(path: string, id: unknown, enabled: unknown): string[] {
+  if (!isPreferenceId(id) || typeof enabled !== 'boolean') throw new Error('Invalid toolbar choice.');
+  // Apply one checkbox change to the latest file, preserving edits from other tabs.
+  const choices = new Set(loadToolbarPreferences(path));
+  if (enabled) choices.add(id);
+  else choices.delete(id);
+  const data: Preferences = { version: 2, hiddenTools: validateHiddenTools([...choices]) };
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(`${path}.tmp`, JSON.stringify(data, null, 2) + '\n');
   renameSync(`${path}.tmp`, path);
+  return data.hiddenTools;
 }
 
 export function toolbarPreferencesMiddleware(path: string) {
@@ -46,8 +48,7 @@ export function toolbarPreferencesMiddleware(path: string) {
     };
     if (req.method === 'GET') {
       try {
-        const key = new URL(req.url || '', 'http://localhost').searchParams.get('key') || '';
-        reply(200, { hiddenTools: loadToolbarPreferences(path, key) });
+        reply(200, { hiddenTools: loadToolbarPreferences(path) });
       } catch (error) { reply(400, { error: (error as Error).message }); }
       return;
     }
@@ -56,9 +57,8 @@ export function toolbarPreferencesMiddleware(path: string) {
     req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
     req.on('end', () => {
       try {
-        const { key, hiddenTools } = JSON.parse(body);
-        saveToolbarPreferences(path, key, hiddenTools);
-        reply(200, { success: true });
+        const { id, enabled } = JSON.parse(body);
+        reply(200, { hiddenTools: saveToolbarPreference(path, id, enabled) });
       } catch (error) { reply(400, { error: (error as Error).message }); }
     });
   };

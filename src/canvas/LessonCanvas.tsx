@@ -719,7 +719,7 @@ export default function LessonCanvas({
   const [showGuideZoomPicker, setShowGuideZoomPicker] = useState(false);
   const [highlightedStepId, setHighlightedStepId] = useState<string | null>(null);
   const [strokeRevealRequest, setStrokeRevealRequest] = useState<(TimelineRevealRequest & { timeline: 'main' | 'audio' }) | null>(null);
-  const { hiddenTools, toggleTool, ready: toolbarPreferencesReady, error: toolbarPreferencesError } = useToolbarPreferences(siteId, topicSlug, subtopicSlug);
+  const { hiddenTools, setPreference: setToolbarPreference, ready: toolbarPreferencesReady, error: toolbarPreferencesError } = useToolbarPreferences();
   // Opt-in controls use a separate preference key so existing hidden-tool lists still default to off.
   const toolbarToolEnabled = (id: string) => OPT_IN_TOOLBAR_TOOLS.has(id) ? hiddenTools.has(`show-${id}`) : !hiddenTools.has(id);
   const pendingHighlightsRef = useRef<{ region: HighlightRegion; step: AnimationStep }[]>([]);
@@ -6229,11 +6229,15 @@ export default function LessonCanvas({
                 <div className="fixed z-[9999] bg-[#101214] border border-[#2a2a4e] rounded-lg shadow-xl p-1.5 min-w-[160px]" style={{ top: 'auto', marginTop: 4 }} ref={(el) => { if (el) { const btn = el.parentElement?.querySelector('button'); if (btn) { const rect = btn.getBoundingClientRect(); el.style.top = (rect.bottom + 4) + 'px'; el.style.left = rect.left + 'px'; } } }} onClick={(e) => e.stopPropagation()}>
                   <PanelScrollArea label="Scroll Toolbar Settings" className="min-w-0 flex-1 max-h-[338px] overflow-y-auto">
                     <div className="text-[8px] text-slate-500 uppercase tracking-wider px-2 py-1 mb-0.5">Toggle tools</div>
-                    {!toolbarPreferencesReady && <p className="text-[10px] text-slate-400 px-2 py-1">Loading saved choices…</p>}
+                    {!toolbarPreferencesReady && !toolbarPreferencesError && <p className="text-[10px] text-slate-400 px-2 py-1">Loading saved choices…</p>}
                     {toolbarPreferencesError && <p role="alert" className="text-[10px] text-amber-300 px-2 py-1 max-w-[240px]">{toolbarPreferencesError}</p>}
                     {TOOLBAR_TOOLS.map(tool => (
                       <label key={tool.id} className="flex items-center gap-2 px-2 py-1 hover:bg-white/[0.04] rounded cursor-pointer">
-                        <input type="checkbox" value={tool.id} disabled={!toolbarPreferencesReady} checked={toolbarToolEnabled(tool.id)} onChange={() => toggleTool(OPT_IN_TOOLBAR_TOOLS.has(tool.id) ? `show-${tool.id}` : tool.id)} className="w-2.5 h-2.5 accent-blue-500 cursor-pointer" />
+                        <input type="checkbox" value={tool.id} disabled={!toolbarPreferencesReady} checked={toolbarToolEnabled(tool.id)} onChange={event => {
+                          const { checked } = event.currentTarget;
+                          if (OPT_IN_TOOLBAR_TOOLS.has(tool.id)) setToolbarPreference(`show-${tool.id}`, checked);
+                          else setToolbarPreference(tool.id, !checked);
+                        }} className="w-2.5 h-2.5 accent-blue-500 cursor-pointer" />
                         <span className={`text-[10px] ${toolbarToolEnabled(tool.id) ? 'text-slate-300' : 'text-slate-600 line-through'}`}>{tool.label}</span>
                       </label>
                     ))}

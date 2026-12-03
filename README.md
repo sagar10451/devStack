@@ -28,7 +28,7 @@ Run `npm run test:intro` with the local editor running to check automatic setup,
 
 ## Toolbar preferences
 
-**Show/hide toolbar buttons** saves each lesson's choices in `data/toolbar-preferences.json`. The shared file takes priority over the browser cache; existing browser choices migrate automatically the first time a lesson has no shared entry. Keep this JSON file synced with the project on other machines (for example, commit/push and pull it with Git). This does not provide live synchronization between separate project copies. The local Vite editor supplies the settings API.
+**Show/hide toolbar buttons** saves one set of choices for all lessons in `data/toolbar-preferences.json`. The local Vite editor reads the file when you open a lesson and writes changes when you toggle a tool. To use the same choices across project copies, sync this file with Git.
 
 ## Local video export
 

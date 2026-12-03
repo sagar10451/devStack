@@ -68,7 +68,7 @@ try {
     }
   });
   await page.setRequestInterception(true);
-  let toolbarChoices = [];
+  const toolbarChoices = new Set();
   page.on('request', request => {
     const { pathname } = new URL(request.url());
     if (pathname.endsWith('/snapshot') && renderPayload) {
@@ -76,8 +76,12 @@ try {
     } else if (pathname === '/__load-audio') {
       void request.respond({ contentType: 'audio/wav', body: narration });
     } else if (pathname === '/__toolbar-preferences') {
-      if (request.method() === 'POST') toolbarChoices = JSON.parse(request.postData()).hiddenTools;
-      void request.respond({ contentType: 'application/json', body: JSON.stringify({ success: true, hiddenTools: toolbarChoices }) });
+      if (request.method() === 'POST') {
+        const { id, enabled } = JSON.parse(request.postData());
+        if (enabled) toolbarChoices.add(id);
+        else toolbarChoices.delete(id);
+      }
+      void request.respond({ contentType: 'application/json', body: JSON.stringify({ hiddenTools: [...toolbarChoices] }) });
     } else if (request.method() !== 'GET') {
       if (pathname === '/__save-canvas') saved = JSON.parse(request.postData()).data;
       void request.respond({ contentType: 'application/json', body: '{"success":true,"hiddenTools":[]}' });
