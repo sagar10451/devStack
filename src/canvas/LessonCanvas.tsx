@@ -33,7 +33,7 @@ import { createSampleOOPLesson } from './sampleLesson';
 import type { AnimationStep, AnimationType, BrushStroke, StepAction, SubTopicLabel, LessonCanvasData, ShapeAnimationConfig, HighlightRegion, PointerArrow } from './types';
 import SubTopicTracker from './SubTopicTracker';
 import RecordingGuide from './RecordingGuide';
-import { SCENE, clampGuideIndex, nextSceneOrigin, resolveSceneGuides, fitImageToScene, getSceneCamera, getSceneScale, setSceneCamera, isSameSceneGuide, type SceneCamera } from './sceneLayout';
+import { SCENE, clampGuideIndex, nextSceneOrigin, resolveSceneGuides, fitImageToScene, getSceneImageFit, isWithinSceneGuide, getSceneCamera, getSceneScale, setSceneCamera, isSameSceneGuide, type SceneCamera } from './sceneLayout';
 import PagePanel from './PagePanel';
 import { applyIdleAnimation } from './animationEngine';
 import { applyStepAnimation, clearStepAnimations, applyBlinkAnimation, applyMoveAnimation, applyTeleportAnimation, rewindMoveRecords, applyZoomToShapes, rewindZoom } from './stepAnimations';
@@ -823,7 +823,8 @@ export default function LessonCanvas({
   const timelineTemporarilyHidden = drawingSwipeMask || (canvasMode === 'reveal' && highlightDrawing);
   const audioSyncVisible = showGlobalTimeline && !isLocked && !isPresenting && !showPublicCanvas && !timelineTemporarilyHidden;
   const audioSyncDocked = sceneLayout && audioSyncVisible;
-  const hideCanvasEditingToolbar = drawingSwipeMask || (mainTimelineOpen && !timelineTemporarilyHidden);
+  const managingStrokes = !isLocked && (brushMode === 'queue' || brushMode === 'edit');
+  const hideCanvasEditingToolbar = drawingSwipeMask || managingStrokes || (mainTimelineOpen && !timelineTemporarilyHidden);
   const freehandMaskDrawingRef = useRef<FreehandTool | false>(false);
   freehandMaskDrawingRef.current = freehandMaskDrawing;
   const [pointerArrows, setPointerArrows] = useState<PointerArrow[]>(initialData?.pointerArrows || []);
@@ -1139,15 +1140,12 @@ export default function LessonCanvas({
     if (image?.type !== 'image' || otherShapes.length > 0) return;
     const pageId = editor.getCurrentPageId();
     const guide = getActiveGuideForPage(pageId);
-    const asset = image.props.assetId ? editor.getAsset(image.props.assetId) : undefined;
-    const dimensions = asset?.type === 'image' ? asset.props : image.props;
-    const fitted = fitImageToScene(dimensions.w, dimensions.h, guide);
+    const fitted = getSceneImageFit(editor, image, guide);
     if (!fitted) return;
     editor.markHistoryStoppingPoint('fit image to guide');
     editor.run(() => {
       editor.reparentShapes([image.id], pageId);
-      editor.updateShape({ id: image.id, type: 'image', x: fitted.x, y: fitted.y, rotation: 0,
-        props: { w: fitted.w, h: fitted.h, crop: null } });
+      editor.updateShape(fitted);
     });
     selectSceneGuide(getActiveGuideIndex(pageId));
   };
@@ -1353,6 +1351,19 @@ export default function LessonCanvas({
       if (includeIntroRef.current) introPageId = prepareCanvasIntro(ed);
       else trackIntroPages(ed);
       const contentPages = ed.getPages().filter(page => !page.meta.introPage);
+      if (initialData?.snapshot && sceneLayoutRef.current && !initialRecoveryId) {
+        for (const page of contentPages) {
+          if (getGuideCountForPage(page.id) !== 1) continue;
+          const images = [...ed.getPageShapeIds(page.id)].map(id => ed.getShape(id)).filter(shape => shape?.type === 'image');
+          const [image] = images;
+          if (images.length !== 1 || !image || image.parentId !== page.id || image.isLocked) continue;
+          const guide = getGuideBordersForPage(page.id)[0];
+          const bounds = ed.getShapePageBounds(image);
+          if (!guide || !bounds || isWithinSceneGuide(bounds, guide)) continue;
+          const fitted = getSceneImageFit(ed, image, guide);
+          if (fitted) ed.updateShape(fitted);
+        }
+      }
       const savedPage = ed.getPages().find(page => page.id === initialData?.editingPageId && (includeIntroRef.current || !page.meta.introPage));
       const contentPage = savedPage ?? contentPages.find(page => ed.getPageShapeIds(page.id).size > 0) ?? contentPages[0];
       editingPageIdRef.current = contentPage?.id ?? null;
@@ -1439,7 +1450,7 @@ export default function LessonCanvas({
       if (anyBroken) setTimeout(() => recoverImages(attempt + 1), 1000);
     };
     setTimeout(() => recoverImages(0), 2000);
-  }, [initialData, topicSlug, subtopicSlug, prepareCanvasIntro, trackIntroPages]);
+  }, [initialData, initialRecoveryId, topicSlug, subtopicSlug, prepareCanvasIntro, trackIntroPages, getGuideCountForPage, getGuideBordersForPage]);
 
   // Re-apply animation state for RF elements after they mount (initial page load)
   // Track tldraw camera for RF viewport sync + auto-snap guide 1 on page switch

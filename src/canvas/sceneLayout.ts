@@ -1,4 +1,4 @@
-import type { Editor } from 'tldraw';
+import type { Editor, TLImageShape } from 'tldraw';
 
 import { SCENE, type SceneCamera } from './sceneGeometry.ts';
 
@@ -19,6 +19,21 @@ export function fitImageToScene(width: number, height: number, origin = { x: 0, 
   const w = width * scale;
   const h = height * scale;
   return { x: origin.x + (SCENE.width - w) / 2, y: origin.y + (SCENE.height - h) / 2, w, h };
+}
+
+export function getSceneImageFit(editor: Editor, image: TLImageShape, origin: { x: number; y: number }) {
+  const asset = image.props.assetId ? editor.getAsset(image.props.assetId) : undefined;
+  const { w, h } = asset?.type === 'image' ? asset.props : image.props;
+  const fitted = fitImageToScene(w, h, origin);
+  if (!fitted) return null;
+  return { id: image.id, type: image.type, x: fitted.x, y: fitted.y, rotation: 0,
+    props: { w: fitted.w, h: fitted.h, crop: null } };
+}
+
+export function isWithinSceneGuide(bounds: { x: number; y: number; maxX: number; maxY: number }, origin: { x: number; y: number }) {
+  const tolerance = 1e-6;
+  return bounds.x >= origin.x - tolerance && bounds.y >= origin.y - tolerance &&
+    bounds.maxX <= origin.x + SCENE.width + tolerance && bounds.maxY <= origin.y + SCENE.height + tolerance;
 }
 
 // tldraw stays at its actual displayed size, so drawing, selection and overlays
