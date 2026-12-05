@@ -616,6 +616,7 @@ export default function LessonCanvas({
   const strokeStepIds = useMemo(() => new Set(highlightRegions
     .filter(region => !pendingRegionIds.has(region.id)).map(region => region.stepId)), [highlightRegions, pendingRegionIds]);
   const [brushMode, setBrushMode] = useState<'draw' | 'draw-highlight' | 'queue' | 'edit' | null>(null);
+  const [straightenHighlightStrokes, setStraightenHighlightStrokes] = useState(true);
   const [queueChoiceIds, setQueueChoiceIds] = useState<string[]>([]);
   const [queueOrder, setQueueOrder] = useState<string[]>([]);
   const [queuedStrokeHistory, setQueuedStrokeHistory] = useState<{ regionId: string; stepId: string }[]>([]);
@@ -7351,7 +7352,14 @@ export default function LessonCanvas({
                 <div role={brushControlsLabel ? 'group' : undefined} aria-label={brushControlsLabel} className="flex shrink-0 items-center gap-1.5">
                   {showDrawingHistory && strokeHistoryControls}
                   {brushDrawing && <BrushSizePicker size={brushDiameter} onChange={setBrushDiameter} />}
-                  {brushMode === 'draw-highlight' && highlightPalette}
+                  {brushMode === 'draw-highlight' && <>
+                    {highlightPalette}
+                    <button type="button" aria-pressed={straightenHighlightStrokes}
+                      onClick={() => setStraightenHighlightStrokes(value => !value)}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${straightenHighlightStrokes ? 'bg-blue-600 text-white border-blue-400' : 'bg-[#101214] text-blue-300 border-blue-500/20'}`}>
+                      Straighten strokes
+                    </button>
+                  </>}
                   {strokeQueueControls}
                 </div>
               </div>
@@ -8413,6 +8421,7 @@ export default function LessonCanvas({
                 {brushDrawing && (
                   <BrushStrokeInput key={`${pid}:${brushMode}`} editor={editor} diameter={brushDiameter * cam.z}
                     highlightColor={brushMode === 'draw-highlight' ? highlightColor : undefined}
+                    straighten={brushMode === 'draw-highlight' && straightenHighlightStrokes}
                     targetAt={(x, y) => {
                       const liveCamera = editor.getCamera();
                       for (const shape of [...imageShapes].reverse()) {

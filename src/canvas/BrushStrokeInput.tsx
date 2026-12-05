@@ -18,6 +18,7 @@ type Gesture = {
   top: number;
   target: BrushTarget;
   stroke: BrushStroke;
+  straighten: boolean;
   preview: string;
   frame?: number;
 };
@@ -27,16 +28,30 @@ function addPoint(event: Pick<PointerEvent, 'clientX' | 'clientY'>, current: Ges
   const y = event.clientY - current.top;
   const { target, stroke } = current;
   const point = { x: (x - target.left) / target.width, y: (y - target.top) / target.height };
+  const start = stroke.points[0];
+  if (current.straighten && start) {
+    const startX = target.left + start.x * target.width;
+    const startY = target.top + start.y * target.height;
+    if (Math.hypot(x - startX, y - startY) < 1.5) {
+      stroke.points.length = 1;
+      current.preview = `M${startX},${startY}l.01,0`;
+    } else {
+      stroke.points[1] = point;
+      current.preview = `M${startX},${startY}L${x},${y}`;
+    }
+    return;
+  }
   const last = stroke.points.at(-1);
   if (last && Math.hypot((point.x - last.x) * target.width, (point.y - last.y) * target.height) < 1.5) return;
   stroke.points.push(point);
   current.preview += `${last ? 'L' : 'M'}${x},${y}`;
 }
 
-export default function BrushStrokeInput({ editor, diameter, highlightColor, targetAt, onStroke, onStrokeCanceled }: {
+export default function BrushStrokeInput({ editor, diameter, highlightColor, straighten = false, targetAt, onStroke, onStrokeCanceled }: {
   editor: Editor;
   diameter: number;
   highlightColor?: string;
+  straighten?: boolean;
   targetAt: (x: number, y: number) => BrushTarget | undefined;
   onStroke: (imageShapeId: string, stroke: BrushStroke) => void;
   onStrokeCanceled: () => void;
@@ -131,7 +146,7 @@ export default function BrushStrokeInput({ editor, diameter, highlightColor, tar
       if (!target) return;
       event.currentTarget.setPointerCapture(event.pointerId);
       const stroke = { points: [], radiusX: diameter / (2 * target.width), radiusY: diameter / (2 * target.height) };
-      const current = { pointerId: event.pointerId, pointerType: event.pointerType, left, top, target, stroke, preview: '' };
+      const current = { pointerId: event.pointerId, pointerType: event.pointerType, left, top, target, stroke, straighten, preview: '' };
       gesture.current = current;
       addPoint(event, current);
       preview.current?.setAttribute('d', `${current.preview}l.01,0`);
