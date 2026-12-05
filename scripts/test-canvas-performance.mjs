@@ -9,7 +9,8 @@ const directory = await mkdtemp(join(tmpdir(), 'devstack-performance-test-'));
 const fixture = join(directory, 'lesson.json');
 execFileSync(process.execPath, ['scripts/create-video-fixture.mjs', fixture]);
 const { lesson } = JSON.parse(await readFile(fixture, 'utf8'));
-const narration = await readFile(join(directory, 'fixture-tone.wav'));
+let narration = await readFile(join(directory, 'fixture-tone.wav'));
+let narrationType = 'audio/wav';
 const { store } = lesson.snapshot.document;
 const sample = store['shape:red'];
 lesson.animationSteps = [];
@@ -18,7 +19,6 @@ lesson.subTopicLabels = [];
 lesson.guideCountMap = {};
 lesson.guideBordersMap = {};
 lesson.globalAudioFile = 'stress.wav';
-store['page:one'].meta.introPage = true;
 for (const shape of Object.values(store).filter(record => record.typeName === 'shape')) delete store[shape.id];
 for (let page = 0; page < 10; page++) {
   const pageId = ['page:one', 'page:two'][page] ?? `page:stress-${page}`;
@@ -60,19 +60,16 @@ try {
   page.on('request', request => {
     const { pathname } = new URL(request.url());
     if (pathname === '/__load-audio') {
-      void request.respond({ status: 200, contentType: 'audio/wav', body: narration });
+      void request.respond({ status: 200, contentType: narrationType, body: narration });
     } else if (request.method() !== 'GET' || pathname === '/__toolbar-preferences') {
       void request.respond({ status: 200, contentType: 'application/json', body: '{"success":true,"hiddenTools":[]}' });
     } else void request.continue();
   });
   await page.goto(`${process.env.VIDEO_TEST_URL || 'http://127.0.0.1:5173'}/__intro-test`, { waitUntil: 'domcontentloaded' });
   await page.evaluate(async fixture => {
-    const play = HTMLMediaElement.prototype.play;
-    HTMLMediaElement.prototype.play = function () {
-      if (this.src.startsWith('blob:')) window.__stressNarration = this;
-      return play.call(this);
-    };
-    (await import('/scripts/intro-test-harness.tsx')).mountLesson(fixture);
+    const { mountLesson, trackNarration } = await import('/scripts/intro-test-harness.tsx');
+    trackNarration(audio => { window.__stressNarration = audio; });
+    mountLesson(fixture);
   }, lesson);
   await page.waitForFunction(() => window.__introEditor?.getIsReadonly());
   await page.waitForSelector('[data-region-id="mask-0-0"]');
@@ -88,6 +85,7 @@ try {
   await page.waitForSelector('[data-region-id="mask-0-0"]', { hidden: true });
 
   await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
+  await page.evaluate(() => window.__introEditor.setCurrentPage('page:two'));
   await page.click('[data-tool="maintimeline"]');
   await page.waitForSelector('[data-timeline-index="51"]');
   const mainCount = (await page.$$('[data-timeline-index]')).length;
@@ -146,6 +144,7 @@ try {
   await waitForCardInView(audioSelected);
   await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Unlocked').click());
   await page.waitForSelector('[data-tool="playback"]', { visible: true });
+  await page.waitForSelector('[data-tool="playback"]:not([disabled])');
   await page.click('[data-tool="playback"]');
   await page.waitForFunction(() => window.__stressNarration && !window.__stressNarration.paused);
   await page.evaluate(() => {
@@ -160,6 +159,77 @@ try {
   }, {}, firstClip);
   assert.equal(await getClip('mask-0-1'), nextClip, 'a future narration cue must remain fully covered after seeking backwards');
   console.log(`Passed on 10 pages, 20 images, 510 masks: manual swipe, narration seek and rewind, Main Timeline (${mainCount} mounted cards), Audio Sync (${audioTrack.cards} mounted merge controls), and scrolling to the final steps.`);
+
+  const longNarration = join(directory, 'seek-test.mp3');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=520:sample_rate=16000', '-b:a', '24k', longNarration]);
+  narration = await readFile(longNarration);
+  narrationType = 'audio/mpeg';
+  const seekLesson = structuredClone(lesson);
+  seekLesson.globalAudioDurations = Object.fromEntries(seekLesson.animationSteps.map(step => [step.id, .5]));
+  seekLesson.globalAudioDurations['__merge_step-mask-1-10'] = 1;
+  const seekStore = seekLesson.snapshot.document.store;
+  const moveShape = 'shape:seek-move';
+  seekStore[moveShape] = { ...seekStore['shape:stress-1-0'], id: moveShape, index: 'a3', x: 100 };
+  const moveStep = seekLesson.animationSteps.find(step => step.id === 'step-mask-1-3');
+  Object.assign(moveStep, { label: 'Move marker', action: 'move', shapeIds: [moveShape], targetPosition: { x: 300, y: 120 } });
+  seekLesson.highlightRegions = seekLesson.highlightRegions.filter(region => region.stepId !== moveStep.id);
+  await page.goto(`${process.env.VIDEO_TEST_URL || 'http://127.0.0.1:5173'}/__intro-test`, { waitUntil: 'domcontentloaded' });
+  await page.evaluate(async fixture => {
+    window.__seekWrites = [];
+    const { mountLesson, trackNarration } = await import('/scripts/intro-test-harness.tsx');
+    trackNarration(audio => { window.__stressNarration = audio; }, (audio, time) => {
+      if (audio === window.__stressNarration) window.__seekWrites.push({ time, delay: performance.now() - window.__seekInputAt });
+    });
+    mountLesson(fixture);
+  }, seekLesson);
+  await page.waitForFunction(() => window.__introEditor?.getIsReadonly());
+  await page.waitForSelector('[data-tool="playback"]:not([disabled])');
+  await page.click('[data-tool="playback"]');
+  await page.waitForFunction(() => window.__stressNarration && !window.__stressNarration.paused && document.body.classList.contains('audio-playing-fullscreen'));
+
+  async function seekWithKeys(keys, expectedTime, expectedPage) {
+    await page.evaluate(keys => {
+      window.__seekWrites = [];
+      window.__seekInputAt = performance.now();
+      for (const key of keys) window.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    }, keys);
+    await page.waitForFunction((time, id) => {
+      if (window.__seekWrites.at(-1)?.time !== time || window.__introEditor.getCurrentPageId() !== id ||
+          window.__stressNarration.seeking || window.__stressNarration.paused) return false;
+      const imageOnPage = window.__introEditor.getCurrentPageShapes().some(shape =>
+        document.querySelector(`[data-shape-id="${shape.id}"] img`)?.complete);
+      if (!imageOnPage) return false;
+      window.__seekReadyDelay = performance.now() - window.__seekInputAt;
+      return true;
+    }, {}, expectedTime, expectedPage);
+    const writes = await page.evaluate(() => window.__seekWrites);
+    assert.equal(writes.length, 1, 'one frame of key presses produces one media seek');
+    const ready = await page.evaluate(() => window.__seekReadyDelay);
+    assert.ok(ready < 250, `the seek took ${ready.toFixed(1)} ms to display the destination with audio playing`);
+    return { media: writes[0].delay, ready };
+  }
+
+  const right = 'ArrowRight', left = 'ArrowLeft';
+  const delays = [];
+  delays.push(await seekWithKeys([right, right], 10, 'page:one'));
+  delays.push(await seekWithKeys(Array(10).fill(right), 60, 'page:two'));
+  await page.waitForSelector('[data-region-id="mask-1-8"]', { hidden: true });
+  await page.waitForSelector('[data-region-id="mask-1-10"]');
+  assert.equal(await page.evaluate(() => window.__introEditor.getCurrentPageShapes().filter(shape => shape.x === 300 && shape.y === 120).length), 1,
+    'the seek restores a skipped move at its destination exactly once');
+  // The merged card shares time 60 and is rendered, while repeated inputs continue from the requested card.
+  delays.push(await seekWithKeys([right, right, left], 64, 'page:two'));
+  delays.push(await seekWithKeys(Array(20).fill(left), 0, 'page:one'));
+  assert.equal(await page.evaluate(id => window.__introEditor.getShape(id).opacity, moveShape), 1, 'rewinding restores the original shape');
+  delays.push(await seekWithKeys(Array(110).fill(right), 508, 'page:stress-9'));
+  await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.evaluate(() => window.__seekWrites.length), 1, 'the right arrow at the last card does not seek again');
+  delays.push(await seekWithKeys([left], 503, 'page:stress-9'));
+  await page.waitForSelector('[data-region-id="mask-9-46"]');
+  await page.waitForSelector('[data-region-id="mask-9-46"]', { hidden: true });
+  assert.ok(await page.evaluate(() => window.__stressNarration.currentTime >= 504 && !window.__stressNarration.paused), 'playback advances to the next cue without another key press');
+  console.log(`Five-card seeks passed on 510 cards, with mixed-direction bursts, shared cues, cross-page seeks, and both boundaries. Input to media seek: ${delays.map(delay => delay.media.toFixed(1)).join(', ')} ms. Destination ready: ${delays.map(delay => delay.ready.toFixed(1)).join(', ')} ms.`);
 } finally {
   await browser.close();
 }

@@ -82,17 +82,25 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
   for (const [key, value] of Object.entries(timings)) {
     if (!Number.isFinite(value) || value < 0) throw new Error(`Invalid timeline duration: ${key}`);
   }
+  // Narration is mixed from the full recording. Keep the original clock for
+  // included visuals even when an intermediate content page is hidden.
+  const hiddenIntroPages = new Set(records.filter(record => record.typeName === 'page' && record.meta?.introPage === true && lesson.includeIntro !== true).map(record => record.id));
+  const timingPages = audioDuration > 0 ? allPages.filter(id => !hiddenIntroPages.has(id)) : pages;
+  const timingSteps = audioDuration > 0
+    ? lessonSteps.map(step => step.pageId ? step : { ...step, pageId: allPages[0] }) : steps;
   const entries = computeTimedEntries({
-    steps, pageIds: pages, durations: timings,
-    pageTopicVisible: new Set((lesson.pageTopicVisible || []).filter(p => pages.includes(p))),
-    pageSubtitleVisible: new Set((lesson.pageSubtitleVisible || []).filter(p => pages.includes(p))),
+    steps: timingSteps, pageIds: timingPages, durations: timings,
+    pageTopicVisible: new Set(lesson.pageTopicVisible || []),
+    pageSubtitleVisible: new Set(lesson.pageSubtitleVisible || []),
     pageTopicModes: lesson.pageTopicModes || {}, pageSubtitleModes: lesson.pageSubtitleModes || {},
-  });
+  }).filter(entry => pages.includes(entry.pageId));
   const starts = new Map(entries.map(entry => [entry.id, entry.start]));
   let groupStart = 0;
   const rough = lesson.canvasMode === 'rough' || lesson.roughMode;
   let playbackPage = pages[0];
   let playbackCamera = defaultCamera(lesson, playbackPage);
+  const firstStepByPage = new Map<string, string>();
+  for (const step of steps) if (step.pageId && !firstStepByPage.has(step.pageId)) firstStepByPage.set(step.pageId, step.id);
   const guidesByPage = new Map(pages.map(page => {
     const saved = lesson.guideBordersMap?.[page] ?? lesson.guideBordersMap?._default ?? lesson.guideBorders ?? [];
     const count = lesson.guideCountMap?.[page] ?? lesson.guideCountMap?._default ?? lesson.guideCount ?? Math.max(1, saved.length);
@@ -101,25 +109,27 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
   const events = steps.map((step, index) => {
     if (!Number.isFinite(step.duration) || step.duration < 0) throw new Error(`Invalid animation duration: ${step.label}`);
     if (step.cameraPosition && (![step.cameraPosition.x, step.cameraPosition.y, step.cameraPosition.z].every(Number.isFinite) || step.cameraPosition.z <= 0)) throw new Error(`Invalid saved camera: ${step.label}`);
-    if (rough && step.cameraPosition) {
+    const page = step.pageId ?? pages[0];
+    const staticOnly = step.preload && firstStepByPage.get(page) !== step.id;
+    if (rough && step.cameraPosition && !staticOnly) {
       if (step.audioStartTime === undefined || !Number.isFinite(step.audioStartTime) || step.audioStartTime < groupStart) {
         throw new Error(`Set ordered audio start times on every camera group (step ${index + 1}).`);
       }
       groupStart = step.audioStartTime;
     }
-    const page = step.pageId ?? pages[0];
     const pageChanged = page !== playbackPage;
     if (pageChanged) {
       playbackPage = page;
       playbackCamera = defaultCamera(lesson, page);
     }
-    const cameraPosition = !rough && index > 0 && !pageChanged && step.cameraPosition && isOverlayStep(step) &&
+    const cameraPosition = staticOnly ? undefined : !rough && index > 0 && !pageChanged && step.cameraPosition && isOverlayStep(step) &&
       isSameSceneGuide(playbackCamera, step.cameraPosition, guidesByPage.get(page) ?? []) ? undefined : step.cameraPosition;
     if (cameraPosition) playbackCamera = cameraPosition;
     return { step, index, cameraPosition, start: narrationStart + (rough ? groupStart : starts.get(step.id) ?? 0) };
   });
   let end = narrationStart + Math.max(0, audioDuration, ...entries.map(e => rough ? 0 : e.start + e.duration));
   for (const event of events) {
+    if (event.step.preload) { end = Math.max(end, event.start + 1 / VIDEO.fps); continue; }
     end = Math.max(end, event.start + event.step.duration / 1000);
     if (event.step.introEffect) end = Math.max(end, event.start + introDuration(event.step));
     if (event.step.label === BRUSH_HIGHLIGHT_LABEL) end = Math.max(end, event.start + BRUSH_HIGHLIGHT_SECONDS + 1 / VIDEO.fps);
@@ -128,7 +138,7 @@ export function compileVideoTimeline(lesson: LessonCanvasData, audioDuration = 0
   for (const region of lesson.highlightRegions || []) {
     if ((region.path?.length ?? 0) < 3 || !pages.includes(region.pageId)) continue;
     const event = events.find(event => event.step.id === region.stepId);
-    if (!event) continue;
+    if (!event || event.step.preload) continue;
     if (region.type === 'glow') end = Math.max(end, event.start + GLOW_SECONDS + 1 / VIDEO.fps);
     if (region.type === 'mask' && region.revealType === 'swipe') end = Math.max(end, event.start + SWIPE_GLOW_SECONDS);
   }
@@ -184,9 +194,10 @@ export function videoStateAt(timeline: VideoTimeline, time: number) {
   };
   for (const event of timeline.events) {
     if (event.start > time) break;
-    currentStep = event.index;
     const nextPage = event.step.pageId || timeline.pages[0];
     const pageChanged = nextPage !== pageId;
+    if (event.step.preload && !pageChanged && event.index !== 0) continue;
+    currentStep = event.index;
     camera = sample(event.start);
     if (pageChanged) { pageId = nextPage; camera = defaultCamera(timeline.lesson, pageId); transition = undefined; }
     const target = event.cameraPosition;
@@ -199,7 +210,7 @@ export function videoStateAt(timeline: VideoTimeline, time: number) {
   return { pageId, currentStep, camera };
 }
 
-export interface ShapeVideoState { visible: boolean; animation?: string; elapsed: number; duration: number; position?: { x: number; y: number } }
+export interface ShapeVideoState { visible: boolean; animation?: string; elapsed: number; duration: number; position?: { x: number; y: number }; preload?: true }
 type ShapeHistory = { events: TimedStep[]; preloaded?: TimedStep };
 const shapeHistories = new WeakMap<VideoTimeline, Map<string, ShapeHistory>>();
 function shapeHistory(timeline: VideoTimeline, id: string): ShapeHistory {
@@ -210,8 +221,8 @@ function shapeHistory(timeline: VideoTimeline, id: string): ShapeHistory {
       if (isOverlayStep(event.step) || event.step.action === 'none') continue;
       for (const target of new Set([...event.step.shapeIds, ...(event.step.exitShapeIds || [])])) {
         const history = histories.get(target) || { events: [] };
-        history.events.push(event);
-        if (!history.preloaded && event.step.animation === 'none' && (event.step.action || 'enter') === 'enter' && event.step.shapeIds.includes(target)) history.preloaded = event;
+        if (!event.step.preload) history.events.push(event);
+        if (!history.preloaded && (event.step.preload || event.step.animation === 'none') && (event.step.action || 'enter') === 'enter' && event.step.shapeIds.includes(target)) history.preloaded = event;
         histories.set(target, history);
       }
     }
@@ -224,6 +235,7 @@ export function shapeStateAt(timeline: VideoTimeline, id: string, time: number):
   const { events, preloaded } = shapeHistory(timeline, id);
   let state: ShapeVideoState = { visible: events.length === 0, elapsed: 0, duration: 0 };
   if (preloaded) state.visible = true;
+  if (preloaded?.step.preload) state.preload = true;
   for (const event of events) {
     if (event.start > time) break;
     const step = event.step;

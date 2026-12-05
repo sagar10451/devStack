@@ -16,11 +16,13 @@ import LiveSwipeMask from './LiveSwipeMask';
 import { LiveFreehandGlow } from './FreehandGlow';
 import { GLOW_SECONDS, GLOW_STEP_LABEL, getGlowLoopPath, isGlowStepLabel, normalizeGlowStep } from './glowRegion';
 import { createRegionPlaybackClock } from './regionPlaybackClock';
+import { retainPlaybackFrame } from './retainPlaybackFrame';
+import { usePreloadedImages } from './usePreloadedImages';
 import { getRegionSoundEnabled, getTimedRegionSound } from './regionSounds';
 import { getSwipeOutline, isSwipeInViewport, SWIPE_SECONDS } from './swipeReveal';
 import type { VideoPayload } from './video/timeline';
 import { generateHandDrawnHighlightPath } from './video/highlightGeometry';
-import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { useState, useReducer, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { getSnapshot, loadSnapshot, toRichText, createShapeId } from 'tldraw';
 import type { Editor, TLImageShape, TLShapeId } from 'tldraw';
 import { Lock, Unlock, Maximize, Minimize, Save, ArrowLeft, ChevronLeft, ChevronRight, ChevronUp, Download, Upload, Palette, Boxes, Code2, FileText, Eye, ImageDown, RotateCcw, Trash2, PanelRight, FlipHorizontal2, Frame, Music, Undo2, Redo2 } from 'lucide-react';
@@ -31,12 +33,14 @@ import { createSampleOOPLesson } from './sampleLesson';
 import type { AnimationStep, AnimationType, BrushStroke, StepAction, SubTopicLabel, LessonCanvasData, ShapeAnimationConfig, HighlightRegion, PointerArrow } from './types';
 import SubTopicTracker from './SubTopicTracker';
 import RecordingGuide from './RecordingGuide';
-import { SCENE, clampGuideIndex, nextSceneOrigin, resolveSceneGuides, fitImageToScene, getSceneCamera, getSceneScale, setSceneCamera, isSameSceneGuide } from './sceneLayout';
+import { SCENE, clampGuideIndex, nextSceneOrigin, resolveSceneGuides, fitImageToScene, getSceneCamera, getSceneScale, setSceneCamera, isSameSceneGuide, type SceneCamera } from './sceneLayout';
 import PagePanel from './PagePanel';
 import { applyIdleAnimation } from './animationEngine';
 import { applyStepAnimation, clearStepAnimations, applyBlinkAnimation, applyMoveAnimation, applyTeleportAnimation, rewindMoveRecords, applyZoomToShapes, rewindZoom } from './stepAnimations';
 import type { MoveRecord } from './stepAnimations';
-import { DEFAULT_DURATION, computeGoNextTimes, computeTimedEntries, normalizeAudioSyncGap } from './audioTimingUtils';
+import { DEFAULT_DURATION, computeTimedEntries, normalizeAudioSyncGap, pageBoundaryDurationKey, pageEntryEndKey, preloadDelayKey } from './audioTimingUtils';
+import { BoundedNarration, NarrationSource, type NarrationTransport } from './BoundedNarration';
+import { indexNarrationCards, narrationCardAt, type NarrationCue } from './narrationSeek';
 import { insertTimelineStepOnPage, isMainTimelineCard, moveTimelineCard, type TimelineCardDestination } from './timelineCardOrder';
 import { audioSyncShapeIds, getAudioSyncBounds, getAudioSyncPage, getAudioSyncPageLabel } from './audioSyncCanvas';
 import { parseClipboardLines } from './pasteUtils';
@@ -447,10 +451,46 @@ export default function LessonCanvas({
   const [globalAudioFileName, setGlobalAudioFileName] = useState<string>(initialData?.globalAudioFile || '');
   const globalAudioFileNameRef = useRef(globalAudioFileName);
   globalAudioFileNameRef.current = globalAudioFileName;
-  const [globalAudioUrl, setGlobalAudioUrl] = useState<string | null>(null);
-  const globalAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [narrationSource, setNarrationSource] = useState<NarrationSource | null>(null);
+  const [audioRevision, reloadNarration] = useReducer(revision => revision + 1, 0);
+  const [narrationError, setNarrationError] = useState('');
+  const narrationSourceRef = useRef<NarrationSource | null>(null);
+  const globalAudioRef = useRef<NarrationTransport | null>(null);
   const [globalAudioPlaying, setGlobalAudioPlaying] = useState(false);
+  const syncNarratedRegionsRef = useRef<((now: number, revealingPage?: boolean) => void) | null>(null);
+  const narratedRegionStartsRef = useRef(new Map<string, number>());
+  const isNarratedRegionDue = useCallback((id: string) => {
+    const start = narratedRegionStartsRef.current.get(id);
+    const audio = globalAudioRef.current;
+    return start !== undefined && !!audio && audio.currentTime >= start;
+  }, []);
+  const outgoingPageFrameRef = useRef<{ element: HTMLElement; frame: number; timeout: number } | null>(null);
+  const clearOutgoingPageFrame = useCallback(() => {
+    const previous = outgoingPageFrameRef.current;
+    if (!previous) return;
+    outgoingPageFrameRef.current = null;
+    cancelAnimationFrame(previous.frame);
+    clearTimeout(previous.timeout);
+    previous.element.remove();
+  }, []);
+  const pageNarrationWaitRef = useRef<{ frame: number; timeout: number; audio: NarrationTransport; music: HTMLAudioElement | null; revealing: boolean } | null>(null);
+  const cancelPageNarrationWait = useCallback((keepOutgoingFrame = false) => {
+    const pending = pageNarrationWaitRef.current;
+    if (pending) {
+      cancelAnimationFrame(pending.frame);
+      clearTimeout(pending.timeout);
+    }
+    pageNarrationWaitRef.current = null;
+    if (!keepOutgoingFrame) clearOutgoingPageFrame();
+    return pending;
+  }, [clearOutgoingPageFrame]);
+  useEffect(() => () => { cancelPageNarrationWait(); }, [cancelPageNarrationWait]);
   const [globalAudioCurrentTime, setGlobalAudioCurrentTime] = useState(0);
+  const updateAudioSyncTime = useCallback((time: number) => {
+    // The time readout is only mounted in editing mode. Playback regions read
+    // the transport directly and do not need a recurring canvas rerender.
+    if (!isLockedRef.current) setGlobalAudioCurrentTime(time);
+  }, []);
   const [globalAudioDuration, setGlobalAudioDuration] = useState(0);
   const [audioSyncGap, setAudioSyncGap] = useState(() => normalizeAudioSyncGap(initialData?.audioSyncGap));
   const audioSyncGapRef = useRef(audioSyncGap);
@@ -470,6 +510,13 @@ export default function LessonCanvas({
   const [audioCountdown, setAudioCountdown] = useState<number | null>(null); // null = no countdown, number = seconds remaining
   const audioCountdownRef = useRef<ReturnType<typeof setInterval> | null>(null); // true when presentation is auto-advancing via global audio
   const narrationStartTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpedPageRef = useRef<string | null>(null);
+  const narrationStartStepRef = useRef(-1);
+  const lastAudioFiredStepRef = useRef(-1);
+  const seekFrameRef = useRef<number | null>(null);
+  const seekAnchorRef = useRef<{ cards: ReturnType<typeof indexNarrationCards>['cards']; index: number; through: number } | null>(null);
+  const seekSoundCutoffRef = useRef(-1);
+  const navigationRevisionRef = useRef(0);
   const introSheenAudio = useRef<HTMLAudioElement | null>(null);
   const [introSheen, setIntroSheen] = useState<{ id: string; startedAt: number } | null>(null);
   const introSheenRef = useRef(introSheen);
@@ -513,6 +560,36 @@ export default function LessonCanvas({
 
   // ─── Highlight mode state ──────────────────────────────────────────────
   const [highlightRegions, setHighlightRegions] = useState<HighlightRegion[]>(initialData?.highlightRegions || []);
+  const preloadStepIds = useMemo(() => new Set(animationSteps.filter(step => step.preload).map(step => step.id)), [animationSteps]);
+  const preloadableStepIds = useMemo(() => {
+    const brushHighlights = new Set(highlightRegions.filter(region => region.type === 'highlight' && region.brush).map(region => region.stepId));
+    return new Set(animationSteps.filter(step => step.preload || ((step.action || 'enter') === 'enter' &&
+      !step.introEffect && !step.audio && !step.exitShapeIds?.length && step.shapeIds.length &&
+      (!isOverlayStep(step) || brushHighlights.has(step.id)))).map(step => step.id));
+  }, [animationSteps, highlightRegions]);
+  const { preloadedImagesByPage, openingImagesByPage } = useMemo(() => {
+    const pages = new Map<string, Set<string>>();
+    const openings = new Map<string, Set<string>>();
+    const add = (page: string, id: string, opensWithPage = false) => {
+      if (editor?.getShape(id as TLShapeId)?.type !== 'image') return;
+      const ids = pages.get(page) ?? new Set<string>();
+      ids.add(id);
+      pages.set(page, ids);
+      if (opensWithPage) {
+        const openingIds = openings.get(page) ?? new Set<string>();
+        openingIds.add(id);
+        openings.set(page, openingIds);
+      }
+    };
+    for (const step of animationSteps) if (step.preload && step.pageId && !isOverlayStep(step)) {
+      for (const id of step.shapeIds) add(step.pageId, id, true);
+    }
+    for (const region of highlightRegions) if (preloadStepIds.has(region.stepId)) add(region.pageId, region.imageShapeId);
+    return { preloadedImagesByPage: pages, openingImagesByPage: openings };
+  }, [editor, animationSteps, highlightRegions, preloadStepIds]);
+  const { ready: readyPreloadedImages, warmed: warmedPlaybackImages } = usePreloadedImages(editor, isLocked, preloadedImagesByPage);
+  const readyPreloadedImagesRef = useRef(readyPreloadedImages);
+  useLayoutEffect(() => { readyPreloadedImagesRef.current = readyPreloadedImages; }, [readyPreloadedImages]);
   const regionsByPage = useMemo(() => {
     const pages = new Map<string, HighlightRegion[]>();
     for (const region of highlightRegions) {
@@ -523,12 +600,13 @@ export default function LessonCanvas({
     return pages;
   }, [highlightRegions]);
   const timedRegions = useMemo(() => highlightRegions.flatMap(region => {
+    if (preloadStepIds.has(region.stepId)) return [];
     if (region.brush && region.type === 'highlight') return [{ region, duration: BRUSH_HIGHLIGHT_SECONDS }];
     if ((region.path?.length ?? 0) < 3) return [];
     if (region.type === 'glow') return [{ region, duration: GLOW_SECONDS }];
     if (region.type === 'mask' && region.revealType === 'swipe') return [{ region, duration: SWIPE_SECONDS }];
     return [];
-  }), [highlightRegions]);
+  }), [highlightRegions, preloadStepIds]);
   const highlightRegionsRef = useRef(highlightRegions);
   highlightRegionsRef.current = highlightRegions;
   const pendingRegions = useMemo(() => getPendingQueueRegions(highlightRegions, animationSteps), [highlightRegions, animationSteps]);
@@ -581,6 +659,7 @@ export default function LessonCanvas({
       pageTopicModes: pageTopicModesRef.current, pageSubtitleModes: pageSubtitleModesRef.current,
     });
     const times = new Map(entries.map(entry => [entry.id, entry.start]));
+    const pageOpenTimes = new Map(entries.filter(entry => entry.pageEntry).map(entry => [entry.pageId, entry.start]));
     if (roughMode) {
       let groupStart = 0;
       for (const step of animationSteps) {
@@ -595,55 +674,92 @@ export default function LessonCanvas({
         delete starts[region.id];
         audioRegionFiredRef.current.delete(region.id);
       }
-      return start === undefined ? [] : [{ id: region.id, start, duration, sound: getTimedRegionSound(region) }];
+      const stepIndex = stepIndexById.get(region.stepId) ?? -1;
+      const sound = stepIndex < narrationStartStepRef.current ? undefined : getTimedRegionSound(region);
+      const waitsForImage = region.type === 'highlight' && !!region.brush && !roughMode && start === pageOpenTimes.get(region.pageId) &&
+        preloadedImagesByPage.get(region.pageId)?.has(region.imageShapeId);
+      return start === undefined ? [] : [{ id: region.id, start, renderStart: start, duration, sound,
+        pageId: region.pageId, imageId: region.imageShapeId, waitsForImage }];
     }).sort((a, b) => a.start - b.start);
+    narratedRegionStartsRef.current = new Map(cues.map(cue => [cue.id, cue.start]));
     const active = new Map<string, (typeof cues)[number]>();
+    const waiting = new Map<string, { cue: (typeof cues)[number]; enteredPage: boolean }>();
     let cursor = 0;
     let previousTime = -1;
     let frame = 0;
-    const tick = (now: number) => {
-      if (audioGapHold.current) return;
+    const activate = (cue: (typeof cues)[number], time: number, now: number) => {
+      if (time - cue.renderStart < cue.duration) {
+        active.set(cue.id, cue);
+        if (cue.sound && cue.start > seekSoundCutoffRef.current && !audioRegionFiredRef.current.has(cue.id)) {
+          playTimedRegionSound(cue.sound);
+        }
+      } else {
+        regionClock.set(cue.id, cue.duration);
+        starts[cue.id] = now - cue.duration * 1000;
+      }
+      audioRegionFiredRef.current.add(cue.id);
+    };
+    const sync = (now: number, revealingPage = false) => {
+      if (audioGapHold.current || (pageNarrationWaitRef.current && !revealingPage)) return;
       const time = audio.currentTime;
+      const pageId = editor.getCurrentPageId();
       if (time < previousTime) {
         // A backward seek can hide future cues and reactivate completed ones.
         while (cursor > 0 && cues[cursor - 1].start > time) {
           const cue = cues[--cursor];
           active.delete(cue.id);
+          waiting.delete(cue.id);
+          cue.renderStart = cue.start;
           delete starts[cue.id];
           regionClock.set(cue.id, -1);
           audioRegionFiredRef.current.delete(cue.id);
         }
         for (let i = 0; i < cursor; i++) {
           const cue = cues[i];
-          if (time < cue.start + cue.duration) active.set(cue.id, cue);
+          if (!waiting.has(cue.id) && time < cue.renderStart + cue.duration) active.set(cue.id, cue);
         }
       }
       previousTime = time;
       while (cursor < cues.length && cues[cursor].start <= time) {
         const cue = cues[cursor++];
-        const elapsed = time - cue.start;
-        if (elapsed < cue.duration) {
-          active.set(cue.id, cue);
-          if (cue.sound && !audioRegionFiredRef.current.has(cue.id)) {
-            playTimedRegionSound(cue.sound);
-          }
-        } else {
-          regionClock.set(cue.id, cue.duration);
-          starts[cue.id] = now - cue.duration * 1000;
+        const onPage = pageId === cue.pageId;
+        if (cue.waitsForImage && cue.start > seekSoundCutoffRef.current && (onPage || time - cue.start < cue.duration) &&
+            (!onPage || !readyPreloadedImagesRef.current.has(cue.imageId))) {
+          waiting.set(cue.id, { cue, enteredPage: onPage });
+          regionClock.set(cue.id, -1);
+          continue;
         }
-        audioRegionFiredRef.current.add(cue.id);
+        activate(cue, time, now);
       }
-      for (const { id, start, duration } of active.values()) {
-        const elapsed = Math.min(time - start, duration);
+      for (const [id, entry] of waiting) {
+        const { cue } = entry;
+        if (pageId === cue.pageId) {
+          entry.enteredPage = true;
+          if (!readyPreloadedImagesRef.current.has(cue.imageId)) continue;
+          cue.renderStart = time;
+        } else if (!entry.enteredPage && time - cue.start < cue.duration && cue.start > seekSoundCutoffRef.current) continue;
+        waiting.delete(id);
+        activate(cue, time, now);
+      }
+      for (const { id, renderStart, duration } of active.values()) {
+        const elapsed = Math.min(time - renderStart, duration);
         regionClock.set(id, elapsed);
         starts[id] = now - elapsed * 1000;
         if (elapsed >= duration) active.delete(id);
       }
+    };
+    syncNarratedRegionsRef.current = sync;
+    const tick = (now: number) => {
+      if (audioGapHold.current) return;
+      sync(now);
       frame = requestAnimationFrame(tick);
     };
     tick(performance.now());
-    return () => cancelAnimationFrame(frame);
-  }, [isLocked, timedRegions, regionClock, animationSteps, globalAudioPlaying, globalAudioDurations, editor, roughMode, includeIntro]);
+    return () => {
+      syncNarratedRegionsRef.current = null;
+      cancelAnimationFrame(frame);
+    };
+  }, [isLocked, timedRegions, regionClock, animationSteps, globalAudioPlaying, globalAudioDurations, editor, roughMode, includeIntro, stepIndexById, preloadedImagesByPage]);
 
   // Manual reveals continue past the next step and restart when rewound.
   useEffect(() => {
@@ -671,7 +787,7 @@ export default function LessonCanvas({
       if (index === currentStep && starts[region.id] === undefined) {
         starts[region.id] = performance.now();
         const sound = getTimedRegionSound(region);
-        if (sound) playTimedRegionSound(sound);
+        if (sound && (!jumpedPageRef.current || region.pageId === editor?.getCurrentPageId())) playTimedRegionSound(sound);
       }
       if (starts[region.id] !== undefined) active.set(region.id, duration);
       else regionClock.set(region.id, undefined);
@@ -841,12 +957,12 @@ export default function LessonCanvas({
   guideCustomHRef.current = guideCustomH;
 
   // Helper: get guide count for a specific page (default 1)
-  const getGuideCountForPage = (pageId: string): number => {
+  const getGuideCountForPage = useCallback((pageId: string): number => {
     return guideCountMapRef.current[pageId] ?? guideCountMapRef.current['_default'] ?? 1;
-  };
+  }, []);
 
   // Helper: get guide borders for the current page, falling back to defaults
-  const getGuideBordersForPage = (pageId: string): { x: number; y: number }[] => {
+  const getGuideBordersForPage = useCallback((pageId: string): { x: number; y: number }[] => {
     const count = getGuideCountForPage(pageId);
     const existing = guideBordersMapRef.current[pageId];
     if (existing && existing.length === count) return existing;
@@ -858,7 +974,7 @@ export default function LessonCanvas({
       result.push(base[i] || { x: i * 50, y: 0 });
     }
     return result;
-  };
+  }, [getGuideCountForPage]);
   const getActiveGuideIndex = (pageId: string) => clampGuideIndex(
     activeGuideMapRef.current[pageId] ?? 0, getGuideCountForPage(pageId)
   );
@@ -1154,6 +1270,19 @@ export default function LessonCanvas({
   const [rfSelectedEdgeIds, setRfSelectedEdgeIds] = useState<string[]>([]);
   const diagramWrapperRef = useRef<HTMLDivElement>(null);
   const moveOriginalPositionsRef = useRef<Record<string, MoveRecord[]>>({});
+  const getLessonDocument = useCallback((ed: Editor) => {
+    const document = getSnapshot(ed.store).document;
+    const moves = Object.values(moveOriginalPositionsRef.current);
+    if (!moves.length) return document;
+    const store = { ...document.store };
+    for (const records of moves.reverse()) for (const record of records) {
+      if (record.cloneId) delete store[record.cloneId as TLShapeId];
+      const originalId = record.originalId as TLShapeId;
+      const original = store[originalId];
+      if (original?.typeName === 'shape') store[originalId] = { ...original, opacity: record.originalOpacity };
+    }
+    return { ...document, store };
+  }, []);
   // Track pending camera-first step: first arrow moves camera, second arrow plays animation
   const pendingCameraStepRef = useRef<{ nextStep: number; step: any } | null>(null);
   const zoomSavedCamerasRef = useRef<Record<string, { x: number; y: number; z: number }>>({});
@@ -1576,6 +1705,7 @@ export default function LessonCanvas({
       document.body.classList.remove('audio-playing-fullscreen');
       // Only stop audio when EXITING fullscreen (was presenting → not presenting)
       if (wasPresenting && !isPresenting && (globalAudioPlaying || narrationStartTimer.current !== null || audioCountdown !== null)) {
+        cancelPageNarrationWait();
         finishAudioGap();
         resetIntroPlayback();
         if (audioCountdownRef.current) {
@@ -1620,7 +1750,7 @@ export default function LessonCanvas({
       }
     }
     return () => { document.body.classList.remove('audio-playing-fullscreen'); };
-  }, [isPresenting, globalAudioPlaying, audioCountdown, resetIntroPlayback, finishAudioGap]);
+  }, [isPresenting, globalAudioPlaying, audioCountdown, resetIntroPlayback, finishAudioGap, cancelPageNarrationWait]);
 
   // ─── Laser stroke playback during audio auto-play ───────────────────────
   // Helper: compute camera group index from a step index
@@ -1848,7 +1978,7 @@ export default function LessonCanvas({
     return () => unsub();
   }, [editor, isLocked, rfSelectedNodeIds, rfSelectedEdgeIds]);
 
-  const applyAnimationState = useCallback((_ed: Editor, steps: AnimationStep[], upToStep: number) => {
+  const applyAnimationState = useCallback((_ed: Editor, steps: AnimationStep[], upToStep: number, seeking = false) => {
     if (steps.length === 0) return;
     const isRevealMode = false;
 
@@ -1886,7 +2016,9 @@ export default function LessonCanvas({
     // But if the page's topic/subtitle needs animate and hasn't been revealed yet, hold them back
     const preloadedIds = new Set(
       steps.filter(s => {
-        if (s.animation !== 'none' || (s.action || 'enter') !== 'enter') return false;
+        if ((s.action || 'enter') !== 'enter') return false;
+        if (s.preload && !isOverlayStep(s)) return true;
+        if (s.animation !== 'none') return false;
         const pid = s.pageId || 'page:page';
         const tMode = pageTopicModesRef.current[pid] || 'preload';
         const sMode = pageSubtitleModesRef.current[pid] || 'preload';
@@ -1955,12 +2087,22 @@ export default function LessonCanvas({
       if (el) { el.classList.add('rf-anim-hidden'); el.classList.remove('rf-anim-visible'); }
     });
 
+    const visibleOnEntry = seeking ? preloadedIds : new Set(steps.filter(step => step.preload && !isOverlayStep(step)).flatMap(step => step.shapeIds));
+    for (const id of visibleOnEntry) {
+      const el = getEl(id);
+      if (!el) continue;
+      el.style.visibility = 'visible';
+      el.style.opacity = '1';
+      el.classList.remove('rf-anim-hidden');
+    }
+
     // Collect which shape IDs should be visible after processing steps
     const shouldBeVisible = new Set<string>();
     const shouldBeHidden = new Set<string>();
 
     // Show/hide up to the given step
     for (let i = 0; i <= upToStep && i < steps.length; i++) {
+      if (steps[i].preload) continue;
       const stepAction = steps[i].action || 'enter';
       if (stepAction === 'none') continue;
 
@@ -2068,15 +2210,29 @@ export default function LessonCanvas({
       }
     }
 
+    for (const records of Object.values(moveOriginalPositionsRef.current)) {
+      for (const { originalId, cloneId } of records) {
+        if (!cloneId) continue;
+        const clone = getEl(cloneId);
+        if (!clone) continue;
+        const hidden = shouldBeHidden.has(originalId);
+        clone.style.visibility = hidden ? 'hidden' : '';
+        clone.style.opacity = hidden ? '0' : '';
+      }
+    }
+
     // Retry: check if any shapes that should be visible weren't found in DOM
     // This handles the race condition where tldraw hasn't rendered shapes yet
     const missingVisible = [...shouldBeVisible].filter(id => 
       isTldrawId(id) && !document.querySelector(`[data-shape-id="${id}"]`)
     );
     if (missingVisible.length > 0) {
+      const revision = navigationRevisionRef.current;
+      const page = _ed.getCurrentPageId();
       const retryApply = (attempt: number) => {
         if (attempt > 5) return; // give up after 5 retries (~500ms total)
         requestAnimationFrame(() => {
+          if (revision !== navigationRevisionRef.current || _ed.getCurrentPageId() !== page) return;
           let stillMissing = false;
           for (const shapeId of missingVisible) {
             const el = document.querySelector(`[data-shape-id="${shapeId}"]`) as HTMLElement | null;
@@ -2152,6 +2308,8 @@ export default function LessonCanvas({
   }, []);
 
   const handleStepsChange = useCallback((newSteps: AnimationStep[]) => {
+    newSteps = newSteps.map(step => step.preload && ((step.action || 'enter') !== 'enter' || step.audio)
+      ? { ...step, preload: undefined } : step);
     const previousSteps = new Map(animationStepsRef.current.map(step => [step.id, step]));
     animationStepsRef.current = newSteps;
     setAnimationSteps(newSteps);
@@ -2183,13 +2341,21 @@ export default function LessonCanvas({
     markDirty();
   }, [isLocked]);
 
+  const toggleTimelinePreload = useCallback((id: string) => {
+    if (!preloadableStepIds.has(id)) return;
+    const steps = animationStepsRef.current.map(step => step.id === id ? { ...step, preload: step.preload ? undefined : true as const } : step);
+    animationStepsRef.current = steps;
+    setAnimationSteps(steps);
+    markDirty();
+  }, [preloadableStepIds, markDirty]);
+
   const clearRemovedStrokeCard = useCallback((id: string) => {
     setEditingHighlightId(null);
     setHighlightedStepId(current => current === id ? null : current);
     setAudioSyncCardId(current => current === id ? null : current);
     setStrokeRevealRequest(current => current?.stepId === id ? null : current);
     setGlobalAudioDurations(previous => {
-      const keys = [id, `__start_${id}`, `__merge_${id}`];
+      const keys = [id, `__start_${id}`, `__merge_${id}`, preloadDelayKey(id), pageBoundaryDurationKey(id), pageEntryEndKey(id)];
       if (!keys.some(key => Object.hasOwn(previous, key))) return previous;
       const next = { ...previous };
       for (const key of keys) delete next[key];
@@ -2908,72 +3074,94 @@ export default function LessonCanvas({
     audioGainRef.current = null;
   }, []);
 
-  // ─── Load global audio file from disk on mount ─────────────────────────
+  const finishNarration = useCallback((audio: NarrationTransport) => {
+    if (globalAudioRef.current !== audio) return;
+    const seconds = audioSyncGapRef.current;
+    if (seconds === 0 || !isLockedRef.current) {
+      setGlobalAudioPlaying(false);
+      return;
+    }
+    finishAudioGap();
+    editorRef.current?.stopCameraAnimation();
+    bgMusicRef.current?.pause();
+    stopStepAudio();
+    const animations = document.getElementById('canvas-export-area')
+      ?.getAnimations({ subtree: true }).filter(animation => animation.playState === 'running') ?? [];
+    for (const animation of animations) animation.pause();
+    // Keep the playback view and its audio clock in place until the silent hold ends.
+    const timer = setTimeout(finishAudioGap, seconds * 1000);
+    audioGapHold.current = { timer, animations };
+  }, [finishAudioGap, stopStepAudio]);
+
+  const createNarration = useCallback((source: NarrationSource, cuts: number[] = []) => {
+    const audio = new BoundedNarration(source, cuts, updateAudioSyncTime, () => finishNarration(audio));
+    return audio;
+  }, [finishNarration, updateAudioSyncTime]);
+
+  const reportNarrationError = useCallback(() => {
+    setGlobalAudioPlaying(false);
+    setNarrationError('Audio playback failed. Reattach the narration audio to try again.');
+  }, []);
+
+  // Load and decode each revision once. A failed decode must not switch back to
+  // an approximate MP3 seek for only one of the playback modes.
   useEffect(() => {
+    setNarrationSource(null);
+    setNarrationError('');
+    setGlobalAudioPlaying(false);
+    setGlobalAudioDuration(0);
+    setGlobalAudioCurrentTime(0);
     if (!globalAudioFileName || !siteId || !topicSlug) return;
-    const url = `/__load-audio?siteId=${encodeURIComponent(siteId)}&topicSlug=${encodeURIComponent(topicSlug)}&fileName=${encodeURIComponent(globalAudioFileName)}`;
-    setGlobalAudioUrl(url);
-    let cancelled = false;
-    // Fetch as blob for reliable seeking (dev server doesn't support Range requests)
-    fetch(url)
-      .then(r => r.blob())
-      .then(blob => {
-        if (cancelled) return;
-        const blobUrl = URL.createObjectURL(blob);
-        setGlobalAudioUrl(blobUrl);
-        const audio = new Audio(blobUrl);
-        audio.preload = 'auto';
-        audio.addEventListener('loadedmetadata', () => {
-          setGlobalAudioDuration(audio.duration);
-        });
-        audio.addEventListener('timeupdate', () => {
-          setGlobalAudioCurrentTime(audio.currentTime);
-        });
-        audio.addEventListener('ended', () => {
-          if (globalAudioRef.current !== audio) return;
-          const seconds = audioSyncGapRef.current;
-          if (seconds === 0 || !isLockedRef.current) {
-            setGlobalAudioPlaying(false);
-            return;
-          }
-          finishAudioGap();
-          editorRef.current?.stopCameraAnimation();
-          bgMusicRef.current?.pause();
-          stopStepAudio();
-          const animations = document.getElementById('canvas-export-area')
-            ?.getAnimations({ subtree: true }).filter(animation => animation.playState === 'running') ?? [];
-          for (const animation of animations) animation.pause();
-          // Keep the playback view and its audio clock in place until the silent hold ends.
-          const timer = setTimeout(finishAudioGap, seconds * 1000);
-          audioGapHold.current = { timer, animations };
-        });
-        globalAudioRef.current = audio;
+    const abort = new AbortController();
+    let source: NarrationSource | undefined;
+    const params = new URLSearchParams({ siteId, topicSlug, fileName: globalAudioFileName });
+    void fetch(`/__load-audio?${params}`, { cache: 'no-store', signal: abort.signal })
+      .then(response => {
+        if (!response.ok) throw new Error('Could not load narration');
+        return response.blob();
       })
-      .catch(() => {});
+      .then(async blob => {
+        if (abort.signal.aborted) return;
+        source = new NarrationSource(blob);
+        await source.decoded;
+        if (abort.signal.aborted) return;
+        narrationSourceRef.current = source;
+        globalAudioRef.current = createNarration(source);
+        setGlobalAudioDuration(source.duration);
+        setNarrationSource(source);
+      })
+      .catch(() => { if (!abort.signal.aborted) reportNarrationError(); });
     return () => {
-      cancelled = true;
+      abort.abort();
+      cancelPageNarrationWait();
       finishAudioGap();
-      if (globalAudioRef.current) {
-        globalAudioRef.current.pause();
-        globalAudioRef.current.src = '';
-        globalAudioRef.current = null;
-      }
+      globalAudioRef.current?.pause();
+      globalAudioRef.current = null;
+      narrationSourceRef.current = null;
+      source?.dispose();
     };
-  }, [globalAudioFileName, siteId, topicSlug, finishAudioGap, stopStepAudio]);
+  }, [globalAudioFileName, audioRevision, siteId, topicSlug, createNarration, cancelPageNarrationWait, finishAudioGap, reportNarrationError]);
 
   // ─── Global Audio control callbacks ──────────────────────────────────────
   const handleGlobalAudioPlayPause = useCallback(() => {
     const audio = globalAudioRef.current;
     if (!audio) return;
-    if (audio.paused) {
+    if (audio.paused && !pageNarrationWaitRef.current) {
       if (!ensureRegionsQueued()) return;
-      audio.play().catch(() => {});
-      setGlobalAudioPlaying(true);
+      void audio.play().then(() => {
+        if (audio === globalAudioRef.current && !audio.paused) setGlobalAudioPlaying(true);
+      }).catch(reportNarrationError);
     } else {
+      cancelPageNarrationWait();
       audio.pause();
       setGlobalAudioPlaying(false);
     }
-  }, [ensureRegionsQueued]);
+  }, [ensureRegionsQueued, cancelPageNarrationWait, reportNarrationError]);
+
+  const pauseEditingNarration = useCallback(() => {
+    globalAudioRef.current?.pause();
+    setGlobalAudioPlaying(false);
+  }, []);
 
   const handleGlobalAudioSeek = useCallback((time: number) => {
     const audio = globalAudioRef.current;
@@ -2987,11 +3175,11 @@ export default function LessonCanvas({
       // Remove audio
       resetIntroPlayback();
       setGlobalAudioFileName('');
-      setGlobalAudioUrl(null);
+      setNarrationSource(null);
       setGlobalAudioDuration(0);
       setGlobalAudioCurrentTime(0);
       setGlobalAudioPlaying(false);
-      if (globalAudioRef.current) { globalAudioRef.current.pause(); globalAudioRef.current.src = ''; }
+      globalAudioRef.current?.pause();
       setGlobalAudioDurations({});
       markDirty();
       return;
@@ -3005,6 +3193,7 @@ export default function LessonCanvas({
       const result = await resp.json();
       if (result.success && result.fileName) {
         setGlobalAudioFileName(result.fileName);
+        reloadNarration();
         markDirty();
       }
     } catch (err) {
@@ -3012,31 +3201,210 @@ export default function LessonCanvas({
     }
   }, [siteId, topicSlug, subtopicSlug, markDirty, resetIntroPlayback]);
 
-  const resetNarrationPlayback = useCallback((audio: HTMLAudioElement) => {
+  const getOpeningImages = useCallback((ed: Editor, pageId: string, camera: SceneCamera, index: number) => {
+    const ids = openingImagesByPage.get(pageId);
+    if (!ids?.size) return [];
+    const viewport = ed.getViewportScreenBounds();
+    const zoom = camera.z * getSceneScale(ed);
+    return [...ids].filter(id => {
+      const bounds = ed.getShapePageBounds(id as TLShapeId);
+      return !!bounds && !!ed.getShape(id as TLShapeId)?.opacity &&
+        (bounds.x + camera.x) * zoom < viewport.width && (bounds.x + bounds.w + camera.x) * zoom > 0 &&
+        (bounds.y + camera.y) * zoom < viewport.height && (bounds.y + bounds.h + camera.y) * zoom > 0 &&
+        isShapeVisibleAtStep(animationStepsRef.current, id, index);
+    });
+  }, [openingImagesByPage]);
+
+  const openingImagesVisible = useCallback((pageId: string, ids: string[]) => {
+    if (!ids.length) return true;
+    if (editorRef.current?.getCurrentPageId() !== pageId) return false;
+    const stage = document.getElementById('canvas-export-area');
+    return ids.every(id => {
+      if (!readyPreloadedImagesRef.current.has(id)) return false;
+      const image = stage?.querySelector<HTMLImageElement>(`[data-shape-id="${CSS.escape(id)}"] img`);
+      return !!image?.naturalWidth && getComputedStyle(image).visibility === 'visible' && image.getClientRects().length > 0;
+    });
+  }, []);
+
+  const coverPageOpening = useCallback((ed: Editor, pageId: string, ids: readonly string[]) => {
+    if (!ids.length || ed.getCurrentPageId() === pageId) return;
+    const stage = document.getElementById('canvas-export-area');
+    if (!stage) return;
+    const previous = outgoingPageFrameRef.current;
+    if (previous) {
+      cancelAnimationFrame(previous.frame);
+      clearTimeout(previous.timeout);
+    }
+    const cover = { element: previous?.element ?? retainPlaybackFrame(stage), frame: 0, timeout: 0 };
+    outgoingPageFrameRef.current = cover;
+    const finish = () => {
+      if (outgoingPageFrameRef.current === cover && !pageNarrationWaitRef.current) clearOutgoingPageFrame();
+    };
+    const check = () => {
+      if (outgoingPageFrameRef.current !== cover) return;
+      const visible = ed.getCurrentPageId() === pageId && ids.every(id => {
+        const image = stage.querySelector<HTMLImageElement>(`[data-shape-id="${CSS.escape(id)}"] img`);
+        const shape = image?.closest<HTMLElement>('[data-shape-id]');
+        return image?.complete && !!image.naturalWidth && getComputedStyle(image).visibility === 'visible' &&
+          !!shape && Number(getComputedStyle(shape).opacity) > 0 && image.getClientRects().length > 0;
+      });
+      if (visible) finish();
+      else cover.frame = requestAnimationFrame(check);
+    };
+    cover.frame = requestAnimationFrame(check);
+    cover.timeout = window.setTimeout(finish, 2000);
+  }, [clearOutgoingPageFrame]);
+
+  const resumePageNarration = useCallback((audio: NarrationTransport, music: HTMLAudioElement | null) => {
+    void audio.play().then(() => {
+      if (audio === globalAudioRef.current && !audio.paused && music === bgMusicRef.current) void music?.play().catch(() => {});
+    }).catch(() => {
+      if (audio === globalAudioRef.current && !pageNarrationWaitRef.current) {
+        isAudioDrivenRef.current = false;
+        setGlobalAudioPlaying(false);
+      }
+    });
+  }, []);
+
+  const revealNarratedPage = useCallback(() => {
+    // Commit the first stroke before revealing the incoming page.
+    const sync = syncNarratedRegionsRef.current;
+    if (sync) flushSync(() => sync(performance.now(), true));
+    clearOutgoingPageFrame();
+  }, [clearOutgoingPageFrame]);
+
+  const waitForOpeningImages = useCallback((audio: NarrationTransport, pageId: string, ids: string[], time: number,
+      resume = resumePageNarration) => {
+    const previous = cancelPageNarrationWait(true);
+    const bgMusic = bgMusicRef.current;
+    const music = previous?.music ?? (bgMusic && !bgMusic.paused ? bgMusic : null);
+    audio.pause();
+    music?.pause();
+    if (audio.currentTime !== time) audio.currentTime = time;
+    setGlobalAudioCurrentTime(time);
+    const ed = editorRef.current;
+    if (ed) coverPageOpening(ed, pageId, ids);
+
+    // A missing asset must not leave the lesson permanently paused.
+    const deadline = performance.now() + 2000;
+    const wait = { frame: 0, timeout: 0, audio, music, revealing: false };
+    pageNarrationWaitRef.current = wait;
+    const resumeAfterPaint = () => {
+      if (pageNarrationWaitRef.current !== wait) return;
+      cancelPageNarrationWait();
+      if (audio === globalAudioRef.current && isLockedRef.current) resume(audio, music);
+    };
+    const finish = () => {
+      if (pageNarrationWaitRef.current !== wait || wait.revealing || seekFrameRef.current !== null) return;
+      wait.revealing = true;
+      cancelAnimationFrame(wait.frame);
+      clearTimeout(wait.timeout);
+      revealNarratedPage();
+      if (document.hidden) resumeAfterPaint();
+      else wait.frame = requestAnimationFrame(() => {
+        wait.frame = requestAnimationFrame(resumeAfterPaint);
+      });
+    };
+    const check = (now: number) => {
+      if (pageNarrationWaitRef.current !== wait) return;
+      if (audio !== globalAudioRef.current || !isLockedRef.current) { cancelPageNarrationWait(); return; }
+      if (seekFrameRef.current !== null || ((!openingImagesVisible(pageId, ids) || audio.seeking) && now < deadline)) {
+        wait.frame = requestAnimationFrame(check);
+        return;
+      }
+      finish();
+    };
+    wait.frame = requestAnimationFrame(check);
+    wait.timeout = window.setTimeout(finish, 2000);
+    return () => {
+      if (!audio.seeking && openingImagesVisible(pageId, ids)) finish();
+    };
+  }, [cancelPageNarrationWait, coverPageOpening, openingImagesVisible, resumePageNarration, revealNarratedPage]);
+
+  const getNarrationCues = useCallback(() => {
+    const steps = animationStepsRef.current;
+    if (!steps.length) return [];
+    const pageIds = editorRef.current?.getPages().filter(page => includeIntroRef.current || !page.meta.introPage)
+      .map(page => page.id as string) ?? [];
+    const pageTopicVisible = pageTopicVisibleRef.current;
+    const pageSubtitleVisible = pageSubtitleVisibleRef.current;
+    const pageTopicModes = pageTopicModesRef.current;
+    const pageSubtitleModes = pageSubtitleModesRef.current;
+    if (!roughModeRef.current) return computeTimedEntries({
+      steps, pageIds, durations: globalAudioDurationsRef.current,
+      pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes,
+    }).filter(cue => !cue.preload || cue.pageEntry);
+
+    // Rough mode uses the saved narration time of each camera group.
+    const cues: NarrationCue[] = [];
+    let start = 0;
+    for (const [index, pageId] of pageIds.entries()) {
+      const groups = steps.filter(step => (step.pageId || 'page:page') === pageId && step.cameraPosition);
+      for (const [groupIndex, group] of groups.entries()) {
+        start = group.audioStartTime ?? start;
+        if (groupIndex === 0) {
+          if (index === 0 && pageTopicVisible.has(pageId) && pageTopicModes[pageId] === 'animate') cues.push({ id: `__topic__${pageId}`, pageId, start });
+          if (pageSubtitleVisible.has(pageId) && pageSubtitleModes[pageId] === 'animate') cues.push({ id: `__subtitle__${pageId}`, pageId, start });
+        }
+        cues.push({ id: group.id, pageId, start });
+      }
+    }
+    return cues.sort((a, b) => a.start - b.start);
+  }, []);
+
+  const prepareNarration = useCallback(() => {
+    const source = narrationSourceRef.current;
+    if (!source) return null;
+    const cuts = getNarrationCues().filter(cue => cue.pageEntry && cue.start > 0 && !excludedPagesRef.current.has(cue.pageId))
+      .map(cue => cue.start);
+    globalAudioRef.current?.pause();
+    source.unlock();
+    const audio = createNarration(source, cuts);
+    globalAudioRef.current = audio;
+    return audio;
+  }, [getNarrationCues, createNarration]);
+
+  const resetNarrationPlayback = useCallback((audio: NarrationTransport) => {
+    cancelPageNarrationWait();
     finishAudioGap();
     resetIntroPlayback();
     audio.pause();
-    audio.currentTime = 0;
-    setGlobalAudioCurrentTime(0);
+    seekSoundCutoffRef.current = -1;
+    seekAnchorRef.current = null;
+    const ed = editorRef.current;
+    const steps = animationStepsRef.current;
+    const jumpedPage = jumpedPageRef.current;
+    jumpedPageRef.current = null;
+    const useJump = ed && jumpedPage === ed.getCurrentPageId() && !ed.getCurrentPage().meta.introPage && !excludedPagesRef.current.has(jumpedPage);
+    const cues = useJump ? getNarrationCues() : [];
+    const cueIndex = cues.findIndex(cue => cue.pageId === jumpedPage && Number.isFinite(cue.start) && cue.start >= 0 &&
+      (!Number.isFinite(audio.duration) || cue.start < audio.duration));
+    const jumpStepIndex = cueIndex >= 0 ? steps.findIndex(step => step.pageId === jumpedPage) : -1;
+    const start = jumpStepIndex >= 0 ? cues[cueIndex].start : 0;
+    audio.currentTime = start;
+    setGlobalAudioCurrentTime(start);
     setGlobalAudioPlaying(false);
     stopStepAudio();
-    setCurrentStep(-1);
     setRevealedTopicPages(new Set());
     setRevealedSubtitlePages(new Set());
     pendingCameraStepRef.current = null;
-    const ed = editorRef.current;
-    const first = animationStepsRef.current.find(step => !excludedPagesRef.current.has(step.pageId || ''));
+    narrationStartStepRef.current = jumpStepIndex;
+    const stepBeforeStart = jumpStepIndex >= 0 ? jumpStepIndex - 1 : -1;
+    setCurrentStep(stepBeforeStart);
+    const first = jumpStepIndex >= 0 ? steps[jumpStepIndex] : steps.find(step => !excludedPagesRef.current.has(step.pageId || ''));
     const firstPage = ed?.getPages().find(page => !excludedPagesRef.current.has(page.id));
-    const pageId = firstPage?.meta.introPage === true ? firstPage.id : first?.pageId ?? firstPage?.id;
+    const pageId = jumpStepIndex >= 0 ? first?.pageId : firstPage?.meta.introPage === true ? firstPage.id : first?.pageId ?? firstPage?.id;
     if (ed && pageId) {
       ed.setCurrentPage(pageId as ReturnType<Editor['getCurrentPageId']>);
       const guide = getGuideBordersForPage(pageId)[0] || { x: 0, y: 0 };
-      setSceneCamera(ed, (first?.pageId === pageId && first.cameraPosition) || { x: -guide.x, y: -guide.y, z: 1 }, { force: true });
-      applyAnimationState(ed, animationStepsRef.current, -1);
+      const cameraStep = jumpStepIndex >= 0 ? steps.find(step => step.pageId === pageId && step.cameraPosition) : first;
+      setSceneCamera(ed, (cameraStep?.pageId === pageId && cameraStep.cameraPosition) || { x: -guide.x, y: -guide.y, z: 1 }, { force: true });
+      applyAnimationState(ed, steps, stepBeforeStart);
     }
-  }, [resetIntroPlayback, stopStepAudio, getGuideBordersForPage, applyAnimationState, finishAudioGap]);
+    return { stepBeforeStart, cueIndex: jumpStepIndex >= 0 ? cueIndex : 0 };
+  }, [resetIntroPlayback, stopStepAudio, getGuideBordersForPage, applyAnimationState, finishAudioGap, getNarrationCues, cancelPageNarrationWait]);
 
-  const startNarrationAfterIntro = useCallback((audio: HTMLAudioElement, fallbackDelay: number, withMusic: boolean) => {
+  const startNarrationAfterIntro = useCallback((audio: NarrationTransport, cueIndex: number, fallbackDelay: number, withMusic: boolean) => {
     const ed = editorRef.current;
     const page = ed?.getCurrentPage();
     const logoId = ed && page?.meta.introPage === true && !excludedPagesRef.current.has(page.id) ? getIntroLogoEffectId(ed) : undefined;
@@ -3044,24 +3412,38 @@ export default function LessonCanvas({
     narrationStartTimer.current = setTimeout(() => {
       narrationStartTimer.current = null;
       if (audio !== globalAudioRef.current || !isLockedRef.current) return;
-      void audio.play().then(() => {
+      const play = () => void audio.play().then(() => {
         if (audio !== globalAudioRef.current || audio.paused || !isLockedRef.current) return;
+        lastAudioFiredStepRef.current = cueIndex - 1;
         isAudioDrivenRef.current = true;
         setGlobalAudioPlaying(true);
         if (withMusic && bgMusicRef.current) {
           bgMusicRef.current.currentTime = 0;
           bgMusicRef.current.play().catch(() => {});
         }
-      }).catch(() => {});
+      }).catch(() => {
+        if (audio === globalAudioRef.current && !pageNarrationWaitRef.current) {
+          isAudioDrivenRef.current = false;
+          reportNarrationError();
+        }
+      });
+      const current = editorRef.current;
+      const pageId = current?.getCurrentPageId();
+      const images = current && pageId ? getOpeningImages(current, pageId, getSceneCamera(current), currentStepRef.current) : [];
+      if (pageId && !openingImagesVisible(pageId, images)) {
+        isAudioDrivenRef.current = true;
+        setGlobalAudioPlaying(true);
+        waitForOpeningImages(audio, pageId, images, audio.currentTime, play);
+      } else play();
     }, logoId ? INTRO_NARRATION_DELAY_SECONDS * 1000 : includeIntroRef.current ? fallbackDelay : 0);
-  }, [playIntroSheen]);
+  }, [playIntroSheen, getOpeningImages, openingImagesVisible, waitForOpeningImages, reportNarrationError]);
 
   // ─── Audio Play with 10-sec countdown (for locked/presentation mode) ────
   const startAudioWithCountdown = useCallback(() => {
     if (!ensureRegionsQueued()) return;
-    const audio = globalAudioRef.current;
+    const audio = prepareNarration();
     if (!audio || !globalAudioFileName) return;
-    resetNarrationPlayback(audio);
+    const { stepBeforeStart, cueIndex } = resetNarrationPlayback(audio);
 
     // Force-preload all images by briefly making all shapes visible
     // This triggers tldraw to load image data for shapes that are currently hidden
@@ -3076,7 +3458,7 @@ export default function LessonCanvas({
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
         if (editorRef.current) {
-          applyAnimationState(editorRef.current, animationStepsRef.current, -1);
+          applyAnimationState(editorRef.current, animationStepsRef.current, stepBeforeStart);
         }
       });
     });
@@ -3091,20 +3473,21 @@ export default function LessonCanvas({
       clearInterval(audioCountdownRef.current!);
       audioCountdownRef.current = null;
       setAudioCountdown(null);
-      startNarrationAfterIntro(audio, 0, bgMusicEnabled);
+      startNarrationAfterIntro(audio, cueIndex, 0, bgMusicEnabled);
     }, 1000);
-  }, [globalAudioFileName, ensureRegionsQueued, resetNarrationPlayback, startNarrationAfterIntro, applyAnimationState, bgMusicEnabled]);
+  }, [globalAudioFileName, prepareNarration, ensureRegionsQueued, resetNarrationPlayback, startNarrationAfterIntro, applyAnimationState, bgMusicEnabled]);
 
   const startQuickPlay = useCallback(() => {
     if (!ensureRegionsQueued()) return;
-    const audio = globalAudioRef.current;
+    const audio = prepareNarration();
     if (!audio || !globalAudioFileName) return;
-    resetNarrationPlayback(audio);
+    const { cueIndex } = resetNarrationPlayback(audio);
     togglePresentation();
-    startNarrationAfterIntro(audio, 1000, false);
-  }, [globalAudioFileName, togglePresentation, ensureRegionsQueued, resetNarrationPlayback, startNarrationAfterIntro]);
+    startNarrationAfterIntro(audio, cueIndex, narrationStartStepRef.current >= 0 ? 0 : 1000, false);
+  }, [globalAudioFileName, prepareNarration, togglePresentation, ensureRegionsQueued, resetNarrationPlayback, startNarrationAfterIntro]);
 
   const pauseGlobalAudio = useCallback(() => {
+    cancelPageNarrationWait();
     finishAudioGap();
     resetIntroPlayback();
     if (audioCountdownRef.current) {
@@ -3118,11 +3501,11 @@ export default function LessonCanvas({
       isAudioDrivenRef.current = false;
     }
     if (bgMusicRef.current) bgMusicRef.current.pause();
-  }, [resetIntroPlayback, finishAudioGap]);
+  }, [resetIntroPlayback, finishAudioGap, cancelPageNarrationWait]);
 
   // ─── Build save data helper ──────────────────────────────────────────────
   const buildSaveData = useCallback((): LessonCanvasData => {
-    const doc = editor ? getSnapshot(editor.store).document : (snapshot as any)?.document;
+    const doc = editor ? getLessonDocument(editor) : (snapshot as any)?.document;
     const view = audioSyncViewRef.current;
     const cam = editor && !isLockedRef.current ? view?.camera ?? getSceneCamera(editor) : editingCameraRef.current;
     const editPage = editor && !isLockedRef.current ? view?.pageId ?? editor.getCurrentPageId() : editingPageIdRef.current;
@@ -3175,7 +3558,7 @@ export default function LessonCanvas({
       highlightRegions: highlightRegions.length > 0 ? highlightRegions : undefined,
       pointerArrows: pointerArrows.length > 0 ? pointerArrows : undefined,
     };
-  }, [editor, snapshot, topicSlug, subtopicSlug, subtopicTitle, animationSteps, subTopicLabels, sidebarTitle, shapeAnimations, diagramData, initialData, pageTopics, pageSubtitles, pageTopicColors, pageSubtitleColors, pageTopicBorderColors, pageSubtitleBorderColors, pageTopicAnimations, pageSubtitleAnimations, pageTopicModes, pageSubtitleModes, bwMode, roughMode, canvasMode, helperShapeIds, guideBordersMap, guideCountMap, guideCustomH, imageGlowColors, manuallyExcludedPages, includeIntro, globalAudioFileName, audioSyncGap, globalAudioDurations, laserStrokes, laserTimings, showSidebar, pageTopicVisible, pageSubtitleVisible, canvasSplitEnabled, highlightRegions, pointerArrows]);
+  }, [editor, getLessonDocument, snapshot, topicSlug, subtopicSlug, subtopicTitle, animationSteps, subTopicLabels, sidebarTitle, shapeAnimations, diagramData, initialData, pageTopics, pageSubtitles, pageTopicColors, pageSubtitleColors, pageTopicBorderColors, pageSubtitleBorderColors, pageTopicAnimations, pageSubtitleAnimations, pageTopicModes, pageSubtitleModes, bwMode, roughMode, canvasMode, helperShapeIds, guideBordersMap, guideCountMap, guideCustomH, imageGlowColors, manuallyExcludedPages, includeIntro, globalAudioFileName, audioSyncGap, globalAudioDurations, laserStrokes, laserTimings, showSidebar, pageTopicVisible, pageSubtitleVisible, canvasSplitEnabled, highlightRegions, pointerArrows]);
 
 
   // Auto-save to disk via Vite plugin — interval-based for reliability
@@ -3227,7 +3610,7 @@ export default function LessonCanvas({
   pageSubtitleVisibleRef.current = pageSubtitleVisible;
 
   const buildDiskSaveData = useCallback((ed: Editor, keepStepAudio = false): LessonCanvasData => {
-    const doc = getSnapshot(ed.store).document;
+    const doc = getLessonDocument(ed);
     const view = audioSyncViewRef.current;
     const cam = isLockedRef.current ? editingCameraRef.current : view?.camera ?? getSceneCamera(ed);
     const editPage = isLockedRef.current ? editingPageIdRef.current : view?.pageId ?? ed.getCurrentPageId();
@@ -3290,7 +3673,7 @@ export default function LessonCanvas({
     }
 
     return data;
-  }, [siteId, topicSlug, subtopicSlug, subtopicTitle, initialData, bwMode]);
+  }, [siteId, topicSlug, subtopicSlug, subtopicTitle, initialData, bwMode, getLessonDocument]);
 
   const refreshRecoveryDrafts = useCallback(async () => {
     const generation = ++recoveryReadGeneration.current;
@@ -3611,8 +3994,10 @@ export default function LessonCanvas({
   // Lock / Unlock
   const toggleLock = useCallback(() => {
     if (!editor || !canvasReadyRef.current) return;
+    jumpedPageRef.current = null;
     finishAudioGap();
     if (isLocked) {
+      cancelPageNarrationWait();
       resetIntroPlayback();
       document.querySelectorAll('style#editor-ready-hide, style#page-switch-hide, style#page-jump-hide').forEach(style => style.remove());
       editor.stopCameraAnimation();
@@ -3631,7 +4016,7 @@ export default function LessonCanvas({
         (el as HTMLElement).style.opacity = '';
       });
       // Delete any move/teleport clones and restore originals
-      for (const records of Object.values(moveOriginalPositionsRef.current)) {
+      for (const records of Object.values(moveOriginalPositionsRef.current).reverse()) {
         rewindMoveRecords(records, editor);
       }
       moveOriginalPositionsRef.current = {};
@@ -3655,6 +4040,9 @@ export default function LessonCanvas({
         el.classList.remove('reveal-shown', 'reveal-dimmed');
       });
       // Reset audio to start
+      globalAudioRef.current?.pause();
+      const source = narrationSourceRef.current;
+      globalAudioRef.current = source ? createNarration(source) : null;
       if (globalAudioRef.current) {
         globalAudioRef.current.currentTime = 0;
         setGlobalAudioCurrentTime(0);
@@ -3675,7 +4063,7 @@ export default function LessonCanvas({
       restoreAudioSyncView(editor);
       editor.updateInstanceState({ isReadonly: false });
       // Restore all saved move/teleport positions before locking
-      for (const records of Object.values(moveOriginalPositionsRef.current)) {
+      for (const records of Object.values(moveOriginalPositionsRef.current).reverse()) {
         rewindMoveRecords(records, editor);
       }
       moveOriginalPositionsRef.current = {};
@@ -3741,7 +4129,7 @@ export default function LessonCanvas({
       setShowGlobalTimeline(false);
       // Do NOT auto-play audio — user clicks Play button manually
     }
-  }, [isLocked, editor, animationSteps, applyAnimationState, stopStepAudio, resetIntroPlayback, restoreAudioSyncView, finishAudioGap]);
+  }, [createNarration, isLocked, editor, animationSteps, applyAnimationState, stopStepAudio, resetIntroPlayback, restoreAudioSyncView, finishAudioGap, cancelPageNarrationWait]);
 
   // Camera nudge — only for completely off-screen elements
   const ensureShapesVisible = useCallback((shapeIds: string[]) => {
@@ -3789,7 +4177,7 @@ export default function LessonCanvas({
     editor.centerOnPoint({ x: pageCenterX, y: pageCenterY }, { force: true, animation: { duration: 300 } });
   }, [editor]);
 
-  const goNext = useCallback(() => {
+  const goNext = useCallback((pageEntryId?: string) => {
     if (!editor || !isLocked || !ensureRegionsQueued()) return;
     if (narrationStartTimer.current !== null || audioGapHold.current) return;
     if (currentStep === -1 && !globalAudioPlayingRef.current && editor.getCurrentPage().meta.introPage === true &&
@@ -3811,7 +4199,7 @@ export default function LessonCanvas({
     const subtitleNeedsStep = hasSubtitle && sMode === 'animate';
 
     // Handle virtual topic step
-    if (topicNeedsStep && !revealedTopicPages.has(pid)) {
+    if (!pageEntryId && topicNeedsStep && !revealedTopicPages.has(pid)) {
       setRevealedTopicPages(prev => new Set(prev).add(pid));
       if (!subtitleNeedsStep) {
         revealedTopicPagesRef.current = new Set([...revealedTopicPages, pid]);
@@ -3827,7 +4215,7 @@ export default function LessonCanvas({
       return;
     }
     // Handle virtual subtitle step
-    if (subtitleNeedsStep && !revealedSubtitlePages.has(pid)) {
+    if (!pageEntryId && subtitleNeedsStep && !revealedSubtitlePages.has(pid)) {
       setRevealedSubtitlePages(prev => new Set(prev).add(pid));
       revealedSubtitlePagesRef.current = new Set([...revealedSubtitlePages, pid]);
       applyAnimationState(editor, animationSteps, currentStep);
@@ -3904,9 +4292,10 @@ export default function LessonCanvas({
     }
 
     // Normal step processing
-    if (currentStep >= animationSteps.length - 1) return;
+    if (!pageEntryId && currentStep >= animationSteps.length - 1) return;
     editor.stopCameraAnimation();
-    let nextStep = currentStep + 1;
+    let nextStep = pageEntryId ? stepIndexById.get(pageEntryId) ?? -1 : currentStep + 1;
+    if (nextStep < 0) return;
 
     // Skip steps on excluded pages
     const excl = excludedPagesRef.current;
@@ -4012,10 +4401,21 @@ export default function LessonCanvas({
 
     // Auto-skip consecutive "none" animation steps (preloaded — already visible)
     // When audio-driven, also skip steps with 0-second audio duration (instant preload)
-    while (nextStep < animationSteps.length &&
-           ((animationSteps[nextStep].animation === 'none' &&
-           (animationSteps[nextStep].action || 'enter') === 'enter') ||
-           (isAudioDrivenRef.current && (globalAudioDurationsRef.current[animationSteps[nextStep].id] ?? DEFAULT_DURATION) <= 0))) {
+    while (nextStep < animationSteps.length) {
+      const candidate = animationSteps[nextStep];
+      if (excl.has(candidate.pageId || '')) { nextStep++; continue; }
+      if (candidate.preload) {
+        // A leading preload can carry the page-open cue. On the open page,
+        // its content is already showing and takes no arrow press or audio cue.
+        if (candidate.pageId && candidate.pageId !== pid) {
+          if (isAudioDrivenRef.current && candidate.id !== pageEntryId) return;
+          break;
+        }
+        nextStep++;
+        continue;
+      }
+      if (!((candidate.animation === 'none' && (candidate.action || 'enter') === 'enter') ||
+          (isAudioDrivenRef.current && (globalAudioDurationsRef.current[candidate.id] ?? DEFAULT_DURATION) <= 0))) break;
       // For audio-driven 0-duration steps, make them visible immediately
       if (isAudioDrivenRef.current && animationSteps[nextStep].animation !== 'none') {
         applyAnimationState(editor!, animationSteps, nextStep);
@@ -4030,8 +4430,10 @@ export default function LessonCanvas({
 
     // Skip over merged steps — advance to the last consecutive merged step
     // so applyAnimationState shows all merged elements in one pass
-    while (nextStep + 1 < animationSteps.length && globalAudioDurationsRef.current[`__merge_${animationSteps[nextStep + 1].id}`] === 1) {
-      nextStep++;
+    for (let index = nextStep + 1; !animationSteps[nextStep].preload && index < animationSteps.length &&
+        (!isAudioDrivenRef.current || animationSteps[index].pageId === animationSteps[nextStep].pageId) &&
+        globalAudioDurationsRef.current[`__merge_${animationSteps[index].id}`] === 1; index++) {
+      if (!animationSteps[index].preload) nextStep = index;
     }
 
     const step = animationSteps[nextStep];
@@ -4039,8 +4441,13 @@ export default function LessonCanvas({
 
     // Switch page if the next step belongs to a different page
     if (step.pageId && (editor.getCurrentPageId() as string) !== step.pageId) {
+      const navigationRevision = navigationRevisionRef.current;
       // Check if the target page has virtual animate steps that need to play first
       const targetPid = step.pageId;
+      if (!pageNarrationWaitRef.current && !outgoingPageFrameRef.current) {
+        const images = step.shapeIds.filter(id => editor.getShape(id as TLShapeId)?.type === 'image');
+        coverPageOpening(editor, targetPid, images);
+      }
       const targetHasTopic = pageTopicVisibleRef.current.has(targetPid);
       const targetHasSubtitle = pageSubtitleVisibleRef.current.has(targetPid);
       const targetTopicNeedsStep = targetHasTopic && pageTopicModesRef.current[targetPid] === 'animate';
@@ -4054,7 +4461,7 @@ export default function LessonCanvas({
       // Preloaded shapes (animation === 'none') should NOT be hidden during page switch
       const preloadedOnTarget = new Set(
         targetPageSteps
-          .filter(s => s.animation === 'none' && (s.action || 'enter') === 'enter')
+          .filter(s => (s.preload && !isOverlayStep(s) || s.animation === 'none') && (s.action || 'enter') === 'enter')
           .flatMap(s => s.shapeIds)
       );
       
@@ -4074,15 +4481,26 @@ export default function LessonCanvas({
       // This transition supplies its own camera. The session listener should
       // keep it instead of snapping to the editing guide after the page change.
       lastTrackedPageRef.current = targetPid;
-      editor.run(() => {
+      const openTargetPage = () => editor.run(() => {
         editor.setCameraOptions({ isLocked: false });
         editor.setCurrentPage(targetPid as ReturnType<Editor['getCurrentPageId']>);
         if (entryCamera) setSceneCamera(editor, entryCamera, { force: true });
       });
+      if (isAudioDrivenRef.current && step.preload && !targetTopicNeedsStep && !targetSubtitleNeedsStep) {
+        flushSync(() => {
+          openTargetPage();
+          setCurrentStep(nextStep);
+        });
+        applyAnimationState(editor, targetPageSteps, targetPageSteps.indexOf(step));
+        editor.setCameraOptions({ isLocked: true });
+        hideStyle.remove();
+        return;
+      }
+      openTargetPage();
 
       // Now apply proper animation state and remove the blanket hide
       requestAnimationFrame(() => {
-        if (!isLockedRef.current || editorRef.current !== editor || editor.getCurrentPageId() !== step.pageId) {
+        if (navigationRevision !== navigationRevisionRef.current || !isLockedRef.current || editorRef.current !== editor || editor.getCurrentPageId() !== step.pageId) {
           hideStyle.remove();
           return;
         }
@@ -4102,7 +4520,7 @@ export default function LessonCanvas({
           setCurrentStep(nextStep - 1);
         } else {
           requestAnimationFrame(() => {
-            if (!isLockedRef.current || editorRef.current !== editor || editor.getCurrentPageId() !== step.pageId) {
+            if (navigationRevision !== navigationRevisionRef.current || !isLockedRef.current || editorRef.current !== editor || editor.getCurrentPageId() !== step.pageId) {
               hideStyle.remove();
               return;
             }
@@ -4111,9 +4529,11 @@ export default function LessonCanvas({
             // entrance animations before either can be painted on the page.
             flushSync(() => setCurrentStep(nextStep));
             runStepAction();
-            playStepAudio(step);
-            playPageCountdownSound(nextStep);
-            playGlowSound(nextStep);
+            if (!step.preload) {
+              playStepAudio(step);
+              playPageCountdownSound(nextStep);
+              playGlowSound(nextStep);
+            }
             requestAnimationFrame(() => hideStyle.remove());
           });
         }
@@ -4156,6 +4576,7 @@ export default function LessonCanvas({
     }
 
     function runStepAction() {
+      if (step.preload) return;
       switch (action) {
         case 'none': break;
         case 'enter': {
@@ -4294,7 +4715,7 @@ export default function LessonCanvas({
       }
     }
 
-  }, [editor, isLocked, currentStep, animationSteps, shapeAnimations, ensureShapesVisible, applyAnimationState, playStepAudio, playPageCountdownSound, playGlowSound, revealedTopicPages, revealedSubtitlePages, ensureRegionsQueued, playIntroSheen]);
+  }, [editor, isLocked, currentStep, animationSteps, shapeAnimations, ensureShapesVisible, applyAnimationState, playStepAudio, playPageCountdownSound, playGlowSound, revealedTopicPages, revealedSubtitlePages, ensureRegionsQueued, playIntroSheen, stepIndexById, coverPageOpening]);
 
   const goPrevious = useCallback(() => {
     if (!editor || !isLocked || !ensureRegionsQueued()) return;
@@ -4397,11 +4818,17 @@ export default function LessonCanvas({
 
     const step = animationSteps[currentStep];
     const action = step.action || 'enter';
+    let prevStep = currentStep - 1;
+    const excluded = excludedPagesRef.current;
+    while (prevStep >= 0) {
+      const candidate = animationSteps[prevStep];
+      const pageEntry = prevStep === 0 || animationSteps[prevStep - 1].pageId !== candidate.pageId;
+      if (!excluded.has(candidate.pageId || '') && (!candidate.preload || pageEntry)) break;
+      prevStep--;
+    }
 
     // Switch page if going back to a step on a different page
-    const targetPageId = currentStep === 0
-      ? animationSteps[0].pageId
-      : animationSteps[currentStep - 1]?.pageId || step.pageId;
+    const targetPageId = animationSteps[Math.max(0, prevStep)]?.pageId || step.pageId;
     if (targetPageId && (editor.getCurrentPageId() as string) !== targetPageId) {
       editor.setCameraOptions({ isLocked: false });
       editor.setCurrentPage(targetPageId as any);
@@ -4422,7 +4849,7 @@ export default function LessonCanvas({
 
     clearStepAnimations(step.shapeIds);
 
-    if (currentStep === 0) {
+    if (prevStep < 0) {
       applyAnimationState(editor, animationSteps, -1);
       // Restore exact presentation start camera to prevent drift from accumulated nudges
       if (presentationStartCameraRef.current) {
@@ -4431,23 +4858,8 @@ export default function LessonCanvas({
       setCurrentStep(-1);
       glowFlickeredRef.current.clear();
     } else {
-      // Find previous step that's not on an excluded page
-      let prevStep = currentStep - 1;
-      const excl = excludedPagesRef.current;
-      while (prevStep >= 0 && excl.has(animationSteps[prevStep].pageId || '')) {
-        prevStep--;
-      }
-      if (prevStep < 0) {
-        applyAnimationState(editor, animationSteps, -1);
-        if (presentationStartCameraRef.current) {
-          setSceneCamera(editor, presentationStartCameraRef.current, { force: true });
-        }
-        setCurrentStep(-1);
-        glowFlickeredRef.current.clear();
-      } else {
-        applyAnimationState(editor, animationSteps, prevStep);
-        setCurrentStep(prevStep);
-      }
+      applyAnimationState(editor, animationSteps, prevStep);
+      setCurrentStep(prevStep);
     }
   }, [editor, isLocked, currentStep, animationSteps, applyAnimationState, stopStepAudio, revealedTopicPages, revealedSubtitlePages, ensureRegionsQueued]);
 
@@ -4459,6 +4871,7 @@ export default function LessonCanvas({
     // Find the first step of this page
     const targetStepIndex = animationSteps.findIndex(s => s.pageId === pageId);
     if (targetStepIndex === -1) return;
+    jumpedPageRef.current = pageId;
 
     // Pre-hide all shapes on the target page (same technique as page switch during presentation)
     const targetPageSteps = animationSteps.filter(s => s.pageId === pageId);
@@ -4500,6 +4913,128 @@ export default function LessonCanvas({
     });
   }, [editor, isLocked, animationSteps, applyAnimationState, stopStepAudio]);
 
+  const narrationSeekIndex = useMemo(() => indexNarrationCards(getNarrationCues(), animationSteps, excludedPages, roughMode),
+    [editor, animationSteps, excludedPages, roughMode, globalAudioDurations, pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes, getNarrationCues]);
+
+  useEffect(() => {
+    if (!globalAudioPlaying) seekAnchorRef.current = null;
+    return () => {
+      if (seekFrameRef.current !== null) cancelAnimationFrame(seekFrameRef.current);
+      seekFrameRef.current = null;
+    };
+  }, [globalAudioPlaying, narrationSeekIndex]);
+
+  const seekNarrationByCards = useCallback((direction: -1 | 1) => {
+    const audio = globalAudioRef.current;
+    const ed = editorRef.current;
+    if (!audio || !ed || (audio.paused && pageNarrationWaitRef.current?.audio !== audio) || audioGapHold.current) return;
+
+    const { cards, pages, timesByStep } = narrationSeekIndex;
+    const last = narrationCardAt(cards, Number.isFinite(audio.duration) ? audio.duration : Infinity, false);
+    if (last < 0) return;
+    const clockIndex = Math.min(last, narrationCardAt(cards, audio.currentTime));
+    const anchor = seekAnchorRef.current;
+    const current = anchor?.cards === cards && (audio.seeking || seekFrameRef.current !== null || clockIndex <= anchor.through)
+      ? anchor.index : clockIndex;
+    if (current < 0 && direction < 0) return;
+    const index = Math.max(0, Math.min(last, current + direction * 5));
+    if (index === current) return;
+    const through = Math.min(last, narrationCardAt(cards, cards[index].start));
+    seekAnchorRef.current = { cards, index, through };
+    if (seekFrameRef.current !== null) return;
+
+    // Accumulate key repeats against the requested card and commit once per frame.
+    const revision = ++navigationRevisionRef.current;
+    seekFrameRef.current = requestAnimationFrame(() => {
+      seekFrameRef.current = null;
+      const request = seekAnchorRef.current;
+      if (request?.cards !== cards || !isLockedRef.current || !globalAudioPlayingRef.current ||
+          audio !== globalAudioRef.current || ed !== editorRef.current || (audio.paused && pageNarrationWaitRef.current?.audio !== audio)) return;
+
+      const target = cards[request.through];
+      const pageSteps = pages.get(target.pageId) ?? [];
+      const changedPage = ed.getCurrentPageId() !== target.pageId;
+      seekSoundCutoffRef.current = target.start;
+      lastAudioFiredStepRef.current = target.cueIndex;
+      narrationStartStepRef.current = -1;
+      pendingCameraStepRef.current = null;
+      zoomSavedCamerasRef.current = {};
+      stopStepAudio();
+      ed.stopCameraAnimation();
+      document.querySelectorAll('style#page-switch-hide, style#page-jump-hide').forEach(style => style.remove());
+      const oldShapes = ed.getCurrentPageShapes().map(shape => shape.id);
+      clearStepAnimations(oldShapes);
+
+      const topics = new Set<string>();
+      const subtitles = new Set<string>();
+      for (let i = 0; i <= request.through; i++) {
+        const card = cards[i];
+        if (card.id === `__topic__${card.pageId}`) topics.add(card.pageId);
+        if (card.id === `__subtitle__${card.pageId}`) subtitles.add(card.pageId);
+      }
+
+      const moves = new Map<string, { x: number; y: number; stepId: string }>();
+      const guides = getGuideBordersForPage(target.pageId);
+      const origin = guides[0] || { x: 0, y: 0 };
+      let camera = { x: -origin.x, y: -origin.y, z: 1 };
+      for (let i = 0; i <= target.pageStepIndex; i++) {
+        const step = pageSteps[i];
+        if (step.cameraPosition && (i === 0 || roughModeRef.current || !sceneLayoutRef.current || !isOverlayStep(step) ||
+            !isSameSceneGuide(camera, step.cameraPosition, guides))) camera = step.cameraPosition;
+        if (step.action === 'exit') step.shapeIds.forEach(id => moves.delete(id));
+        step.exitShapeIds?.forEach(id => moves.delete(id));
+        const position = step.targetPosition;
+        if ((step.action === 'move' || step.action === 'teleport') && position) {
+          step.shapeIds.forEach(id => moves.set(id, { ...position, stepId: step.id }));
+        }
+      }
+
+      const images = getOpeningImages(ed, target.pageId, camera, target.stepIndex);
+      const needsImages = !openingImagesVisible(target.pageId, images);
+      const interrupted = needsImages ? null : cancelPageNarrationWait();
+      if (needsImages) waitForOpeningImages(audio, target.pageId, images, target.start);
+      else audio.currentTime = target.start;
+      const now = performance.now();
+      for (const { region, duration } of timedRegions) {
+        const start = timesByStep.get(region.stepId);
+        if (region.pageId !== target.pageId || start === undefined) continue;
+        const elapsed = target.start < start ? -1 : Math.min(duration, target.start - start);
+        regionClock.set(region.id, elapsed);
+        if (elapsed < 0) delete regionStartsRef.current[region.id];
+        else regionStartsRef.current[region.id] = now - elapsed * 1000;
+      }
+      flushSync(() => {
+        ed.run(() => {
+          for (const records of Object.values(moveOriginalPositionsRef.current).reverse()) rewindMoveRecords(records, ed);
+          moveOriginalPositionsRef.current = {};
+          if (changedPage) ed.setCurrentPage(target.pageId as ReturnType<Editor['getCurrentPageId']>);
+          for (const [id, { x, y, stepId }] of moves) {
+            const records = applyMoveAnimation([id], { x, y }, 0, ed);
+            (moveOriginalPositionsRef.current[stepId] ??= []).push(...records);
+          }
+          setSceneCamera(ed, camera, { force: true });
+          ed.setCameraOptions({ isLocked: true });
+        }, { history: 'ignore' });
+        currentStepRef.current = target.stepIndex;
+        setCurrentStep(target.stepIndex);
+        setTldrawCamera(ed.getCamera());
+        setGlobalAudioCurrentTime(target.start);
+        setRevealedTopicPages(topics);
+        setRevealedSubtitlePages(subtitles);
+        resetIntroPlayback();
+      });
+      applyAnimationState(ed, pageSteps, target.pageStepIndex, true);
+      if (interrupted) resumePageNarration(audio, interrupted.music);
+      if (changedPage) requestAnimationFrame(() => {
+        if (revision === navigationRevisionRef.current && isLockedRef.current && ed === editorRef.current &&
+            ed.getCurrentPageId() === target.pageId && currentStepRef.current === target.stepIndex) {
+          applyAnimationState(ed, pageSteps, target.pageStepIndex, true);
+        }
+      });
+    });
+  }, [narrationSeekIndex, timedRegions, regionClock, stopStepAudio, getGuideBordersForPage, resetIntroPlayback, applyAnimationState,
+    getOpeningImages, openingImagesVisible, cancelPageNarrationWait, waitForOpeningImages, resumePageNarration]);
+
   // Keyboard
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -4529,131 +5064,107 @@ export default function LessonCanvas({
         return;
       }
       if (isLocked) {
-        if (e.key === 'ArrowRight') { e.preventDefault(); goNext(); }
-        else if (e.key === 'ArrowLeft') { e.preventDefault(); goPrevious(); }
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        if (globalAudioPlayingRef.current) seekNarrationByCards(e.key === 'ArrowRight' ? 1 : -1);
+        else if (e.key === 'ArrowRight') goNext();
+        else goPrevious();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isLocked, goNext, goPrevious]);
+  }, [isLocked, goNext, goPrevious, seekNarrationByCards]);
 
   // ─── Global audio auto-advance — fire steps at marker timestamps ────────
-  const lastAudioFiredStepRef = useRef(-1);
   useEffect(() => {
     if (!isLocked || !globalAudioPlaying || !globalAudioRef.current) {
       lastAudioFiredStepRef.current = -1;
       return;
     }
 
-    const steps = animationStepsRef.current;
-    if (steps.length === 0) return;
-
-    // ─── ROUGH MODE: fire goNext at each camera lock's audioStartTime ─────
-    if (roughModeRef.current) {
-      // Build goNextTimes from camera lock audioStartTime values
-      // Each camera group = one goNext() call. Virtual topic/subtitle goNext calls
-      // are also needed (they fire before the camera group goNext).
-      const pages = editorRef.current?.getPages().filter(page => includeIntroRef.current || !page.meta.introPage) ?? [];
-      const pageIdsList = pages.map(p => p.id as string);
-      const goNextTimes: number[] = [];
-
-      let prevCameraTime = 0;
-
-      for (let pi = 0; pi < pageIdsList.length; pi++) {
-        const pid = pageIdsList[pi];
-        const pageSteps = steps.filter(s => (s.pageId || 'page:page') === pid);
-        if (pageSteps.length === 0) continue;
-
-        // Find camera groups on this page (steps with cameraPosition)
-        const cameraGroupStarts = pageSteps.filter(s => s.cameraPosition);
-        if (cameraGroupStarts.length === 0) continue;
-
-        for (const groupStep of cameraGroupStarts) {
-          const startTime = groupStep.audioStartTime ?? prevCameraTime;
-          prevCameraTime = startTime;
-
-          // Virtual topic goNext (page 1 only, before the first group on that page)
-          if (groupStep === cameraGroupStarts[0]) {
-            if (pi === 0 && pageTopicVisibleRef.current.has(pid)) {
-              const tMode = pageTopicModesRef.current[pid] || 'preload';
-              if (tMode === 'animate') goNextTimes.push(startTime);
-            }
-            if (pageSubtitleVisibleRef.current.has(pid)) {
-              const sMode = pageSubtitleModesRef.current[pid] || 'preload';
-              if (sMode === 'animate') goNextTimes.push(startTime);
-            }
-          }
-
-          // Camera group goNext
-          goNextTimes.push(startTime);
-        }
-      }
-
-      // Sort times (they should be in order if user set them correctly, but be safe)
-      goNextTimes.sort((a, b) => a - b);
-
-      const interval = setInterval(() => {
-        const audio = globalAudioRef.current;
-        if (!globalAudioPlayingRef.current || !audio || audio.paused) return;
-        const now = audio.currentTime;
-
-        let targetCallIdx = -1;
-        for (let i = 0; i < goNextTimes.length; i++) {
-          if (now >= goNextTimes[i]) targetCallIdx = i;
-          else break;
-        }
-
-        if (targetCallIdx > lastAudioFiredStepRef.current) {
-          const callsToMake = targetCallIdx - lastAudioFiredStepRef.current;
-          for (let i = 0; i < callsToMake; i++) {
-            goNext();
-          }
-          lastAudioFiredStepRef.current = targetCallIdx;
-        }
-      }, 100);
-
-      return () => clearInterval(interval);
-    }
-
-    // ─── NON-ROUGH MODE: use cumulative step durations (existing behavior) ──
-    const durations = globalAudioDurationsRef.current;
-
-    const pages = editorRef.current?.getPages().filter(page => includeIntroRef.current || !page.meta.introPage) ?? [];
-    const pageIdsList = pages.map(p => p.id as string);
-
-    const goNextTimes = computeGoNextTimes({
-      steps,
-      pageIds: pageIdsList,
-      durations,
-      pageTopicVisible: pageTopicVisibleRef.current,
-      pageSubtitleVisible: pageSubtitleVisibleRef.current,
-      pageTopicModes: pageTopicModesRef.current,
-      pageSubtitleModes: pageSubtitleModesRef.current,
-    });
-
-    const interval = setInterval(() => {
+    const cues = getNarrationCues();
+    if (!cues.length) return;
+    const hasPreloadedPageEntries = cues.some(cue => cue.pageEntry);
+    const runDueCues = () => {
       const audio = globalAudioRef.current;
-      if (!globalAudioPlayingRef.current || !audio || audio.paused) return;
-      const now = audio.currentTime;
+      const lastFired = lastAudioFiredStepRef.current;
+      if (!globalAudioPlayingRef.current || !audio || audio.paused || audio.seeking || seekFrameRef.current !== null || pageNarrationWaitRef.current ||
+          hasPreloadedPageEntries && document.getElementById('page-switch-hide')) return;
 
-      let targetCallIdx = -1;
-      for (let i = 0; i < goNextTimes.length; i++) {
-        if (now >= goNextTimes[i]) targetCallIdx = i;
-        else break;
+      let targetCallIdx = lastFired;
+      while (targetCallIdx + 1 < cues.length && audio.currentTime >= cues[targetCallIdx + 1].start) {
+        targetCallIdx++;
       }
+      if (targetCallIdx === lastFired) return;
 
-      if (targetCallIdx > lastAudioFiredStepRef.current) {
-        const callsToMake = targetCallIdx - lastAudioFiredStepRef.current;
-        for (let i = 0; i < callsToMake; i++) {
-          goNext();
+      let pageEntryIndex = -1;
+      if (hasPreloadedPageEntries) for (let index = lastFired + 1; index <= targetCallIdx; index++) {
+        if (cues[index].pageEntry) { pageEntryIndex = index; break; }
+      }
+      if (pageEntryIndex === lastFired + 1) {
+        // A page made entirely of Preload items can share its opening with
+        // another page. Commit the last included opening before releasing audio.
+        const openingTime = cues[pageEntryIndex].start;
+        for (let i = pageEntryIndex + 1; i <= targetCallIdx && cues[i].start === openingTime; i++) {
+          if (cues[i].pageEntry && !excludedPagesRef.current.has(cues[i].pageId)) pageEntryIndex = i;
         }
-        lastAudioFiredStepRef.current = targetCallIdx;
+        const cue = cues[pageEntryIndex];
+        lastAudioFiredStepRef.current = pageEntryIndex;
+        if (excludedPagesRef.current.has(cue.pageId)) return;
+        const ed = editorRef.current;
+        const index = stepIndexById.get(cue.id) ?? -1;
+        if (ed && ed.getCurrentPageId() !== cue.pageId) {
+          const guides = getGuideBordersForPage(cue.pageId);
+          const guide = guides[clampGuideIndex(activeGuideMapRef.current[cue.pageId] ?? 0, guides.length)] ?? { x: 0, y: 0 };
+          const camera = animationStepsRef.current[index]?.cameraPosition ?? { x: -guide.x, y: -guide.y, z: 1 };
+          const images = getOpeningImages(ed, cue.pageId, camera, index);
+          const checkImages = images.length || audio instanceof BoundedNarration
+            ? waitForOpeningImages(audio, cue.pageId, images, cue.start) : undefined;
+          goNext(cue.id);
+          checkImages?.();
+        } else {
+          if (index > currentStepRef.current) setCurrentStep(index);
+        }
+        return;
       }
-    }, 100);
+      if (pageEntryIndex > lastFired) targetCallIdx = pageEntryIndex - 1;
 
-    return () => clearInterval(interval);
-  }, [isLocked, globalAudioPlaying, goNext]);
+      // When starting directly on a page, let a title or subtitle reveal commit
+      // before advancing another cue due at the same time.
+      const startStep = narrationStartStepRef.current;
+      const pageId = animationStepsRef.current[startStep]?.pageId;
+      if (pageId && currentStepRef.current === startStep - 1) {
+        // Preloaded shapes are already visible. Wait for a cue that actually
+        // advances the page, especially if the entire selected page is preloaded.
+        const dueCues = cues.slice(lastFired + 1, targetCallIdx + 1);
+        if (dueCues.every(cue => 'preloaded' in cue && cue.preloaded)) {
+          lastAudioFiredStepRef.current = targetCallIdx;
+          return;
+        }
+        if ((pageTopicModesRef.current[pageId] === 'animate' && pageTopicVisibleRef.current.has(pageId) && !revealedTopicPagesRef.current.has(pageId)) ||
+            (pageSubtitleModesRef.current[pageId] === 'animate' && pageSubtitleVisibleRef.current.has(pageId) && !revealedSubtitlePagesRef.current.has(pageId))) {
+          targetCallIdx = lastFired + 1;
+        }
+      }
+      for (let i = lastFired + 1; i <= targetCallIdx; i++) {
+        // goNext consumes consecutive merged cards in one pass.
+        if (!roughModeRef.current && i > lastFired + 1 && cues[i].pageId === cues[i - 1].pageId &&
+          globalAudioDurationsRef.current[`__merge_${cues[i].id}`] === 1) continue;
+        goNext();
+      }
+      lastAudioFiredStepRef.current = targetCallIdx;
+    };
 
+    const interval = setInterval(() => { if (document.hidden) runDueCues(); }, 100);
+    let frame = 0;
+    const checkCues = () => {
+      runDueCues();
+      frame = requestAnimationFrame(checkCues);
+    };
+    frame = requestAnimationFrame(checkCues);
+    return () => { clearInterval(interval); cancelAnimationFrame(frame); };
+  }, [isLocked, globalAudioPlaying, goNext, getNarrationCues, stepIndexById, getGuideBordersForPage,
+    getOpeningImages, waitForOpeningImages]);
 
   // ─── Capture clipboard data before tldraw intercepts paste ────────────────
   useEffect(() => {
@@ -5724,9 +6235,11 @@ export default function LessonCanvas({
     }
     return times;
   }, [editor, animationSteps, globalAudioDurations, pageTopicVisible, pageSubtitleVisible, pageTopicModes, pageSubtitleModes, roughMode, includeIntro]);
+  const canPlayIntroSound = useCallback((step: AnimationStep, audioStart?: number) =>
+    step.pageId === editorRef.current?.getCurrentPageId() && (audioStart === undefined || audioStart > seekSoundCutoffRef.current), []);
   const introPlayback = useIntroPlayback({
     locked: isLocked && includeIntro, steps: animationSteps, currentStep, audioPlaying: globalAudioPlaying,
-    audioRef: globalAudioRef, getAudioStarts: getIntroAudioStarts, sheen: introSheen, excludedPages,
+    audioRef: globalAudioRef, getAudioStarts: getIntroAudioStarts, sheen: introSheen, excludedPages, canPlaySound: canPlayIntroSound,
   });
   const addQueueDraft = (region: HighlightRegion) => {
     setBrushError('');
@@ -5975,6 +6488,8 @@ export default function LessonCanvas({
   const audioSyncTimeline = audioSyncVisible && (
     <GlobalAudioTimeline
       steps={animationSteps}
+      preloadableStepIds={preloadableStepIds}
+      onTogglePreload={toggleTimelinePreload}
       onMoveCard={handleMoveTimelineCard}
       strokeStepIds={strokeStepIds}
       onDeleteStroke={deleteTimelineStroke}
@@ -5983,7 +6498,9 @@ export default function LessonCanvas({
       onDurationsChange={durations => { setGlobalAudioDurations(durations); markDirty(); }}
       gap={audioSyncGap}
       onGapChange={seconds => { setAudioSyncGap(normalizeAudioSyncGap(seconds)); markDirty(); }}
-      audioFileUrl={globalAudioUrl}
+      audioSource={narrationSource}
+      onPauseNarration={pauseEditingNarration}
+      onPlaybackError={reportNarrationError}
       onAudioFileChange={handleGlobalAudioFileChange}
       isPlaying={globalAudioPlaying}
       onPlayPause={handleGlobalAudioPlayPause}
@@ -6112,7 +6629,7 @@ export default function LessonCanvas({
               <span className="text-slate-300 text-xs font-medium min-w-[40px] text-center" style={{ display: isPresenting ? 'none' : undefined }}>
                 {currentStep + 1} / {animationSteps.length}
               </span>
-              <button data-tool="nextstep" onClick={goNext} disabled={currentStep >= animationSteps.length - 1} className="p-1 rounded bg-[#101214] border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_6px_rgba(59,130,246,0.2)] disabled:opacity-30 disabled:cursor-not-allowed transition-all">
+              <button data-tool="nextstep" onClick={() => goNext()} disabled={currentStep >= animationSteps.length - 1} className="p-1 rounded bg-[#101214] border border-blue-500/20 hover:border-blue-400/40 hover:shadow-[0_0_6px_rgba(59,130,246,0.2)] disabled:opacity-30 disabled:cursor-not-allowed transition-all">
                 <ChevronRight className="w-3.5 h-3.5 text-blue-300" />
               </button>
               {/* Page jump — hidden in fullscreen presenting */}
@@ -6136,6 +6653,7 @@ export default function LessonCanvas({
             </div>
           )}
 
+          {narrationError && <span role="status" className="text-xs text-red-300">{narrationError}</span>}
           {/* Audio Sync Play/Pause — visible when locked + not presenting + audio file exists */}
           {isLocked && !isPresenting && globalAudioFileName && (
             <div className="flex items-center gap-1.5 flex-shrink-0">
@@ -6160,7 +6678,7 @@ export default function LessonCanvas({
                 </button>
               ) : (
                 <button
-                  data-tool="playback" onClick={quickPlay ? startQuickPlay : startAudioWithCountdown}
+                  data-tool="playback" disabled={!narrationSource} onClick={quickPlay ? startQuickPlay : startAudioWithCountdown}
                   className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 hover:shadow-[0_0_8px_rgba(16,185,129,0.2)] transition-all"
                 >
                   ▶ Play
@@ -7014,13 +7532,6 @@ export default function LessonCanvas({
             stopStepAudio();
             pauseGlobalAudio();
             const lesson = structuredClone(buildSaveData());
-            // Live move effects create temporary clones. Remove those from the
-            // export snapshot and restore only its original shapes, never the editor.
-            const store = (lesson.snapshot as { document?: { store?: Record<string, { opacity: number }> } }).document?.store;
-            if (store) for (const records of Object.values(moveOriginalPositionsRef.current)) for (const record of records) {
-              if (record.cloneId) delete store[record.cloneId];
-              if (store[record.originalId]) store[record.originalId].opacity = 1;
-            }
             setVideoExportPayload({ lesson, siteId, options: { narration: true, tailSeconds: 1, background: { enabled: bgMusicEnabled, volume: bgMusicVolume, loop: bgMusicLoop } } });
           }}
           title={sceneLayout ? 'Render a 1920 × 1080 MP4 with audio' : 'Enable 16:9 Scene to export video'}
@@ -7330,6 +7841,9 @@ export default function LessonCanvas({
             ...(sceneLayout ? { width: SCENE.width * stageScale, height: SCENE.height * stageScale, flexShrink: 0 } : {}),
           }}>
             <div id="canvas-export-area" className="absolute inset-0" inert={audioSyncDocked || undefined} onClick={() => { setEditingHighlightId(null); setEditingArrowId(null); setHighlightedStepId(null); setStrokeRevealRequest(null); }}>
+              {isLocked && editor && <style>{[...(preloadedImagesByPage.get(editor.getCurrentPageId()) ?? [])]
+                .filter(id => !readyPreloadedImages.has(id)).map(id =>
+                  `#canvas-export-area [data-shape-id="${CSS.escape(id)}"] { visibility: hidden !important; opacity: 0 !important; }`).join('\n')}</style>}
           {/* tldraw canvas — always visible */}
           <div onPointerDownCapture={brushMode === 'queue' && !isLocked ? event => {
               event.preventDefault();
@@ -7339,6 +7853,7 @@ export default function LessonCanvas({
             <CanvasEditor
               snapshot={snapshot}
               introPlayback={introPlayback}
+              warmedPlaybackImages={warmedPlaybackImages}
               onEditorReady={handleEditorReady}
               onDocumentChange={markDirty}
               onLoadError={handleSnapshotLoadError}
@@ -7556,6 +8071,8 @@ export default function LessonCanvas({
                     height: imgBounds.h * cam.z,
                   };
                   const brushHighlight = !isMask && region.brush;
+                  const preloadedHighlight = !!brushHighlight && preloadStepIds.has(region.stepId);
+                  if (isLocked && preloadedImagesByPage.get(pid)?.has(region.imageShapeId) && !readyPreloadedImages.has(region.imageShapeId)) return null;
                   if ((isSwipeMask || brushHighlight || isGlow) && region.path && !isSwipeInViewport(region.path, imageScreenBounds, viewport)) return null;
                   if ((isSwipeMask || brushHighlight || isGlow) && isLocked && !(isPending && showQueueReview)) {
                     if (!imageVisibility.has(region.imageShapeId)) {
@@ -7632,8 +8149,9 @@ export default function LessonCanvas({
                           {...imageScreenBounds} zIndex={PAINT_MASK_LAYER}
                         />
                       ) : brushHighlight ? (
-                        <LiveBrushHighlight brush={brushHighlight} color={region.color} noSwipe={region.noSwipe} regionId={region.id} {...imageScreenBounds}
-                          clock={regionClock} locked={isLocked} revealed={stepIdx >= 0 && stepIdx < currentStep}
+                        <LiveBrushHighlight brush={brushHighlight} color={region.color} noSwipe={preloadedHighlight || region.noSwipe} regionId={region.id} {...imageScreenBounds}
+                          clock={regionClock} locked={isLocked && !preloadedHighlight} revealed={!globalAudioPlaying && stepIdx >= 0 && stepIdx < currentStep}
+                          isCueDue={isLocked && globalAudioPlaying && !preloadedHighlight ? isNarratedRegionDue : undefined}
                           zIndex={99990}
                           className={isRegionHighlighted ? 'region-highlighted' : undefined}
                         />
@@ -8340,7 +8858,9 @@ export default function LessonCanvas({
                     }
                     return maxTime > 0 ? maxTime + 1 : 0; // +1 sec gap
                   })()}
-                  audioFileUrl={globalAudioUrl}
+                  audioSource={narrationSource}
+                  onPauseNarration={pauseEditingNarration}
+                  onPlaybackError={reportNarrationError}
                   onAudioFileChange={handleGlobalAudioFileChange}
                   isPlaying={globalAudioPlaying}
                   onPlayPause={handleGlobalAudioPlayPause}
@@ -8381,7 +8901,7 @@ export default function LessonCanvas({
                     const audio = globalAudioRef.current;
                     if (!audio) return;
                     audio.currentTime = time;
-                    audio.play().catch(() => {});
+                    void audio.play().catch(reportNarrationError);
                   }}
                   onStopAudio={() => {
                     const audio = globalAudioRef.current;

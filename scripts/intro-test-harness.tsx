@@ -9,6 +9,24 @@ import type { LessonCanvasData } from '../src/canvas/types';
 import { PresentationProvider, usePresentation } from '../src/data/presentationContext';
 import { PortalProvider } from '../src/data/portalContext';
 import LessonPage from '../src/pages/LessonPage';
+import { BoundedNarration } from '../src/canvas/BoundedNarration';
+
+export function trackNarration(onPlay: (audio: BoundedNarration, start: number) => void,
+  onSeek?: (audio: BoundedNarration, time: number) => void) {
+  const original = BoundedNarration.prototype.play;
+  BoundedNarration.prototype.play = async function () {
+    const start = this.currentTime;
+    await original.call(this);
+    if (!this.paused && !this.seeking) onPlay(this, start);
+  };
+  if (onSeek) {
+    const time = Object.getOwnPropertyDescriptor(BoundedNarration.prototype, 'currentTime')!;
+    Object.defineProperty(BoundedNarration.prototype, 'currentTime', { ...time, set(value: number) {
+      onSeek(this, value);
+      time.set!.call(this, value);
+    } });
+  }
+}
 
 function FixturePresentButton() {
   const { togglePresentation } = usePresentation();

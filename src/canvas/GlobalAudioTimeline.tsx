@@ -6,6 +6,7 @@
  */
 
 import PanelScrollArea from './PanelScrollArea';
+import { BoundedNarration, type NarrationSource } from './BoundedNarration';
 import { useCallback, useRef, useState, useMemo, useEffect } from 'react';
 import { Play, Pause, Upload, Trash2, ChevronDown, Minus, Plus } from 'lucide-react';
 import type { AnimationStep } from './types';
@@ -14,7 +15,7 @@ import type { DiagramData } from './diagram/diagramTypes';
 import { getShapeIcon } from './TimelineBar';
 import { TIMELINE_CARD_WIDTH, TIMELINE_SEPARATOR_WIDTH, TIMELINE_TRACK_PADDING, useTimelineWindow, type TimelineRevealRequest } from './useTimelineWindow';
 import { isOverlayStep } from './stepVisibility';
-import { AUDIO_SYNC_GAPS, AUTO_GAP, DEFAULT_DURATION, SYNC_TIME_STEP } from './audioTimingUtils';
+import { AUDIO_SYNC_GAPS, DEFAULT_DURATION, SYNC_TIME_STEP, pageBoundaryDurationKey, pageEntryEndKey, preloadDelayKey, precedingPreloadRun, timelineCardTimes } from './audioTimingUtils';
 import { INTRO_CHAPTER_LABEL } from './intro/playback';
 import { getAudioSyncPageLabel } from './audioSyncCanvas';
 import { TimelineCardMoveButton, TimelineCardMoveMenu } from './TimelineCardMove';
@@ -39,6 +40,8 @@ type UnifiedStep = {
 
 interface GlobalAudioTimelineProps {
   steps: AnimationStep[];
+  preloadableStepIds: ReadonlySet<string>;
+  onTogglePreload: (id: string) => void;
   onMoveCard: (id: string, destination: TimelineCardDestination) => void;
   strokeStepIds: ReadonlySet<string>;
   onDeleteStroke: (id: string) => boolean;
@@ -47,7 +50,9 @@ interface GlobalAudioTimelineProps {
   onDurationsChange: (durations: Record<string, number>) => void;
   gap: number;
   onGapChange: (seconds: number) => void;
-  audioFileUrl: string | null;
+  audioSource: NarrationSource | null;
+  onPauseNarration: () => void;
+  onPlaybackError: () => void;
   onAudioFileChange: (file: File | null) => void;
   isPlaying: boolean;
   onPlayPause: () => void;
@@ -89,6 +94,8 @@ function formatShort(seconds: number): string {
 
 export default function GlobalAudioTimeline({
   steps,
+  preloadableStepIds,
+  onTogglePreload,
   onMoveCard,
   strokeStepIds,
   onDeleteStroke,
@@ -97,7 +104,9 @@ export default function GlobalAudioTimeline({
   onDurationsChange,
   gap,
   onGapChange,
-  audioFileUrl,
+  audioSource,
+  onPauseNarration,
+  onPlaybackError,
   onAudioFileChange,
   isPlaying,
   onPlayPause,
@@ -200,35 +209,18 @@ export default function GlobalAudioTimeline({
     if (strokeRevealRequest) setMinimized(false);
   }, [strokeRevealRequest]);
 
-  // ─── Compute start times (with 500ms gap between cards) ──────────────────
-  const startTimesMap = useMemo(() => {
-    const map = new Map<string, number>();
-    let cum = 0;
-    for (let i = 0; i < unifiedSteps.length; i++) {
-      const us = unifiedSteps[i];
-      if (i === 0) {
-        cum = audioDurations[`__start_${us.id}`] ?? 0;
-      }
-      const isMerged = i > 0 && audioDurations[`__merge_${us.id}`] === 1;
-      if (isMerged) {
-        // Merged card starts at same time as previous card
-        map.set(us.id, map.get(unifiedSteps[i - 1].id) ?? cum);
-      } else {
-        map.set(us.id, cum);
-      }
-      if (!isMerged) {
-        const defaultDur = us.isPreloaded ? 0 : DEFAULT_DURATION;
-        const dur = audioDurations[us.id] ?? defaultDur;
-        cum += dur + (dur > 0 ? AUTO_GAP : 0);
-      }
-    }
-    return map;
-  }, [unifiedSteps, audioDurations]);
+  const timingCards = useMemo(() => unifiedSteps.map(us => ({
+    id: us.id, pageId: us.pageId, preloaded: us.isPreloaded, preload: us.step?.preload, intro: !!us.step?.introEffect,
+  })), [unifiedSteps]);
+  const cardTimes = useMemo(() => timelineCardTimes(timingCards, audioDurations), [timingCards, audioDurations]);
 
-  // ─── Duration helpers ───────────────────────────────────────────────────
-  const getDuration = useCallback((id: string, isPreloaded: boolean) => {
-    return audioDurations[id] ?? (isPreloaded ? 0 : DEFAULT_DURATION);
-  }, [audioDurations]);
+  const canMergeCard = (index: number) => index > 0 && (!cardTimes[index].linkedStart || (
+    unifiedSteps[index - 1].pageId === unifiedSteps[index].pageId && !unifiedSteps[index - 1].step?.preload &&
+    !(unifiedSteps[index - 1].type !== 'element' && unifiedSteps[index - 1].isPreloaded)
+  ));
+  const lastEndIndex = unifiedSteps.findLastIndex((card, index) =>
+    !card.step?.preload && !(canMergeCard(index) && audioDurations[`__merge_${card.id}`] === 1));
+  const narrationEnd = Number.isFinite(duration) && duration > 0 ? duration : Infinity;
 
   const adjustStartOffset = useCallback((id: string, delta: number) => {
     const key = `__start_${id}`;
@@ -236,8 +228,32 @@ export default function GlobalAudioTimeline({
     onDurationsChange({ ...audioDurations, [key]: Math.max(0, Math.round((current + delta) * 1000) / 1000) });
   }, [audioDurations, onDurationsChange]);
 
+  const adjustCardEnd = useCallback((id: string, delta: number, index: number) => {
+    const { start, end, linkedEnd, linkedPageEntry, endLimit, offset } = cardTimes[index];
+    const limit = index === lastEndIndex && delta > 0 ? narrationEnd : Infinity;
+    if (limit - end <= 1e-9) return;
+    if (linkedPageEntry && !linkedEnd) {
+      const next = Math.max(start, Math.min(limit, Math.round((end + delta) * 1000) / 1000));
+      if (next !== end) onDurationsChange({ ...audioDurations, [pageEntryEndKey(id)]: next - offset });
+      return;
+    }
+    const nominalDuration = audioDurations[id] ?? (timingCards[index].preloaded ? 0 : DEFAULT_DURATION);
+    const key = linkedEnd ? pageBoundaryDurationKey(id) : id;
+    const current = linkedEnd ? end - start : nominalDuration;
+    const change = Math.min(endLimit - end, Math.max(start - end, delta));
+    const next = Math.max(0, Math.round((current + change) * 1000) / 1000);
+    onDurationsChange({ ...audioDurations, [key]: Math.min(next, current + (limit - end)) });
+  }, [audioDurations, cardTimes, lastEndIndex, narrationEnd, onDurationsChange, timingCards]);
+
   // Adjust a card's start time — cascades backward to adjust previous non-merged card's duration
   const adjustCardStart = useCallback((id: string, delta: number, idx: number) => {
+    if (cardTimes[idx].linkedStart) return;
+    const run = timingCards[idx].preload ? -1 : precedingPreloadRun(timingCards, idx);
+    if (run >= 0) {
+      const delay = Math.max(0, Math.round((cardTimes[idx].start - cardTimes[run].start + delta) * 1000) / 1000);
+      onDurationsChange({ ...audioDurations, [preloadDelayKey(id)]: delay });
+      return;
+    }
     if (idx === 0) {
       // First card: just adjust its start offset
       adjustStartOffset(id, delta);
@@ -255,17 +271,14 @@ export default function GlobalAudioTimeline({
       adjustStartOffset(unifiedSteps[0].id, delta);
       return;
     }
+    if (cardTimes[prevIdx].linkedPageEntry && !cardTimes[prevIdx].linkedEnd) {
+      adjustCardEnd(prevUs.id, delta, prevIdx);
+      return;
+    }
     const prevDur = audioDurations[prevUs.id] ?? (prevUs.isPreloaded ? 0 : DEFAULT_DURATION);
     const newPrevDur = Math.max(0, Math.round((prevDur + delta) * 1000) / 1000);
     onDurationsChange({ ...audioDurations, [prevUs.id]: newPrevDur });
-  }, [audioDurations, onDurationsChange, unifiedSteps, adjustStartOffset]);
-
-  // Adjust a card's end (duration) — cascades forward to adjust next card's start
-  const adjustCardEnd = useCallback((id: string, delta: number, isPreloaded: boolean) => {
-    const current = audioDurations[id] ?? (isPreloaded ? 0 : DEFAULT_DURATION);
-    const newDur = Math.max(0, Math.round((current + delta) * 1000) / 1000);
-    onDurationsChange({ ...audioDurations, [id]: newDur });
-  }, [audioDurations, onDurationsChange]);
+  }, [audioDurations, onDurationsChange, unifiedSteps, adjustCardEnd, adjustStartOffset, timingCards, cardTimes]);
 
   // Toggle merge — card plays simultaneously with previous card
   const toggleMerge = useCallback((id: string) => {
@@ -289,74 +302,41 @@ export default function GlobalAudioTimeline({
     e.target.value = '';
   }, [onAudioFileChange]);
 
-  // ─── Per-card audio preview (independent of global audio) ───────────────
-  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
-  const previewEndTimeRef = useRef<number>(0);
+  const previewAudioRef = useRef<BoundedNarration | null>(null);
   const [previewingStepId, setPreviewingStepId] = useState<string | null>(null);
 
-  // Create persistent preview audio element once when audioFileUrl is available
-  // Use Blob URL for reliable seeking (range request issues with dev server)
-  const previewBlobUrlRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!audioFileUrl) { previewBlobUrlRef.current = null; previewAudioRef.current = null; return; }
-    let cancelled = false;
-    fetch(audioFileUrl)
-      .then(r => r.blob())
-      .then(blob => {
-        if (cancelled) return;
-        const url = URL.createObjectURL(blob);
-        previewBlobUrlRef.current = url;
-        const audio = new Audio(url);
-        audio.preload = 'auto';
-        previewAudioRef.current = audio;
-
-        const handleTimeUpdate = () => {
-          if (previewEndTimeRef.current > 0 && audio.currentTime >= previewEndTimeRef.current) {
-            audio.pause();
-            previewEndTimeRef.current = 0;
-            setPreviewingStepId(null);
-          }
-        };
-        audio.addEventListener('timeupdate', handleTimeUpdate);
-        audio.addEventListener('ended', () => { previewEndTimeRef.current = 0; setPreviewingStepId(null); });
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
-        previewAudioRef.current.src = '';
-        previewAudioRef.current = null;
-      }
-      if (previewBlobUrlRef.current) URL.revokeObjectURL(previewBlobUrlRef.current);
-      previewBlobUrlRef.current = null;
-      previewAudioRef.current = null;
-    };
-  }, [audioFileUrl]);
-
   const stopPreview = useCallback(() => {
-    if (previewAudioRef.current) {
-      previewAudioRef.current.pause();
-    }
-    previewEndTimeRef.current = 0;
+    previewAudioRef.current?.pause();
+    previewAudioRef.current = null;
     setPreviewingStepId(null);
   }, []);
 
+  useEffect(() => {
+    setPreviewingStepId(null);
+    return () => {
+      previewAudioRef.current?.pause();
+      previewAudioRef.current = null;
+    };
+  }, [audioSource]);
+
   const playCardPreview = useCallback((id: string) => {
-    const audio = previewAudioRef.current;
-    if (!audio || !audioFileUrl) return;
-
-    const start = startTimesMap.get(id) ?? 0;
-    const isPreloaded = unifiedSteps.find(s => s.id === id)?.isPreloaded ?? false;
-    const dur = audioDurations[id] ?? (isPreloaded ? 0.5 : 3);
-
-    audio.pause();
-    audio.currentTime = start;
-    previewEndTimeRef.current = start + dur;
+    if (!audioSource) return;
+    const index = unifiedSteps.findIndex(step => step.id === id);
+    const time = cardTimes[index];
+    if (!time || time.start >= audioSource.duration) return;
+    const previewDuration = audioDurations[id] ?? (unifiedSteps[index].isPreloaded ? 0.5 : 3);
+    const end = time.linkedStart || time.linkedEnd ? time.end : time.start + previewDuration;
+    stopPreview();
+    onPauseNarration();
+    const stopIfCurrent = () => { if (previewAudioRef.current === audio) stopPreview(); };
+    const audio = new BoundedNarration(audioSource, [], () => {}, stopIfCurrent);
+    previewAudioRef.current = audio;
     setPreviewingStepId(id);
-    audio.play().catch(() => {});
-  }, [audioFileUrl, startTimesMap, audioDurations, unifiedSteps]);
+    // Audition a zero-length cue briefly, including a cue at the start of the file.
+    void audio.playRange(time.start, end > time.start ? end : time.start + 0.5).catch(() => {
+      if (previewAudioRef.current === audio) { stopPreview(); onPlaybackError(); }
+    });
+  }, [audioSource, audioDurations, cardTimes, unifiedSteps, onPauseNarration, onPlaybackError, stopPreview]);
 
   return (
     <div className="flex-shrink-0 bg-[#0a0a14] border-t border-[#1a1a2e]">
@@ -378,14 +358,14 @@ export default function GlobalAudioTimeline({
               ))}
             </select>
           </label>
-          {!audioFileUrl ? (
+          {!audioSource ? (
             <button onClick={() => fileInputRef.current?.click()} className="flex items-center gap-1 text-[9px] text-blue-400 hover:text-blue-300 px-2 py-0.5 rounded border border-blue-500/20 hover:bg-blue-500/10">
               <Upload className="w-3 h-3" /> Upload Audio
             </button>
           ) : (
             <>
               <button
-                onClick={() => { onPlayPause(); }}
+                onClick={() => { stopPreview(); onPlayPause(); }}
                 className={`flex items-center gap-1 text-[9px] px-2 py-0.5 rounded border transition-all ${isPlaying ? 'text-blue-300 border-blue-500/30 bg-blue-500/10' : 'text-slate-400 border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30'}`}
               >
                 {isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
@@ -428,12 +408,14 @@ export default function GlobalAudioTimeline({
                 const isSelectedCard = us.id === selectedCardId;
                 const isMoveMenuOpen = us.id === moveMenuStepId;
                 const isStroke = !!us.step && isOverlayStep(us.step) && strokeStepIds.has(us.id);
-                const stepDuration = getDuration(us.id, us.isPreloaded);
-                const stepStart = startTimesMap.get(us.id) ?? 0;
-                const stepEnd = stepStart + stepDuration;
-                const isActive = audioFileUrl && currentTime >= stepStart && currentTime < stepEnd && stepDuration > 0;
+                const preload = us.step?.preload === true;
+                const pageEntry = preload && steps.find(step => step.pageId === pid)?.id === us.id;
+                const { start: stepStart, end: stepEnd, linkedStart } = cardTimes[idx];
+                const stepDuration = stepEnd - stepStart;
+                const isActive = !preload && audioSource && currentTime >= stepStart && currentTime < stepEnd && stepDuration > 0;
                 const displayNum = idx + 1;
-                const isMerged = idx > 0 && audioDurations[`__merge_${us.id}`] === 1;
+                const canMerge = canMergeCard(idx);
+                const isMerged = canMerge && audioDurations[`__merge_${us.id}`] === 1;
 
                 // Page separator
                 const showSep = idx > 0 && unifiedSteps[idx - 1].pageId !== pid;
@@ -472,7 +454,7 @@ export default function GlobalAudioTimeline({
                     <div
                       data-audio-sync-card={us.id}
                       onClickCapture={event => {
-                        if (event.target instanceof Element && event.target.closest('[data-delete-timeline-stroke]')) return;
+                        if (event.target instanceof Element && event.target.closest('[data-delete-timeline-stroke], [data-preload-control]')) return;
                         onSelectCard(us.id);
                         if (moveMenuStepId && !isMoveMenuOpen) setMoveMenuStepId(null);
                       }}
@@ -499,7 +481,7 @@ export default function GlobalAudioTimeline({
                       <button type="button" aria-pressed={isSelectedCard} className="flex w-full items-center gap-1.5 border-b border-white/[0.06] bg-gradient-to-r from-[#12122a] to-[#0d0d1a] px-2 py-1.5 text-left focus-visible:outline focus-visible:outline-inset focus-visible:outline-cyan-300">
                         <span className="text-[9px] font-bold text-blue-400/70">{String(displayNum).padStart(2, '0')}</span>
                         {us.isPreloaded && <span className="text-[7px] text-slate-600">⚡</span>}
-                        {isMerged && <span className="text-[7px] text-purple-400">🔗</span>}
+                        {isMerged && !preload && <span className="text-[7px] text-purple-400">🔗</span>}
                         {isVirtual ? (
                           <>
                             <span className="text-[10px]">{virtualIcon}</span>
@@ -521,7 +503,7 @@ export default function GlobalAudioTimeline({
 
                       {/* Play + Duration control */}
                       <div className="px-2 py-2 flex items-center gap-1.5">
-                        {audioFileUrl && (
+                        {audioSource && !preload && (
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
@@ -544,7 +526,7 @@ export default function GlobalAudioTimeline({
 
                         {/* Start / Animate controls */}
                         <div className="flex flex-col gap-0.5 flex-1 min-w-0">
-                          {isMerged ? (
+                          {preload && !pageEntry ? null : isMerged && !pageEntry ? (
                             <>
                               <span className="text-[8px] text-purple-400/80 italic">🔗 Plays with previous</span>
                             </>
@@ -552,25 +534,34 @@ export default function GlobalAudioTimeline({
                             <>
                           {/* Start time — all cards adjustable */}
                           <div className="flex items-center gap-1">
-                            <span className="text-[7px] text-slate-600 w-7">Start</span>
-                            <button type="button" aria-label="Decrease start by 250 ms" onClick={(e) => { e.stopPropagation(); adjustCardStart(us.id, -SYNC_TIME_STEP, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Minus className="w-2 h-2" /></button>
-                            <span className="text-[8px] font-mono text-cyan-300 min-w-[40px] text-center">{formatShort(stepStart)}</span>
-                            <button type="button" aria-label="Increase start by 250 ms" onClick={(e) => { e.stopPropagation(); adjustCardStart(us.id, SYNC_TIME_STEP, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Plus className="w-2 h-2" /></button>
+                            <span className={`text-[7px] text-slate-400 ${pageEntry ? 'w-11' : 'w-7'}`}>{pageEntry ? 'Next page' : 'Start'}</span>
+                            {!linkedStart && !isMerged && <button type="button" aria-label={pageEntry ? 'Decrease page-open time by 250 ms' : 'Decrease start by 250 ms'} onClick={(e) => { e.stopPropagation(); adjustCardStart(us.id, -SYNC_TIME_STEP, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Minus className="w-2 h-2" /></button>}
+                            <span className="text-[8px] font-mono text-cyan-300 min-w-[40px] text-center" data-audio-sync-start title={linkedStart ? "Follows the previous page’s End" : undefined}>{formatShort(stepStart)}</span>
+                            {!linkedStart && !isMerged && <button type="button" aria-label={pageEntry ? 'Increase page-open time by 250 ms' : 'Increase start by 250 ms'} onClick={(e) => { e.stopPropagation(); adjustCardStart(us.id, SYNC_TIME_STEP, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Plus className="w-2 h-2" /></button>}
                           </div>
                           {/* Animate end time */}
-                          <div className="flex items-center gap-1">
+                          {!preload && <div className="flex items-center gap-1">
                             <span className="text-[7px] text-slate-600 w-7">End</span>
-                            <button type="button" aria-label="Decrease end by 250 ms" onClick={(e) => { e.stopPropagation(); adjustCardEnd(us.id, -SYNC_TIME_STEP, us.isPreloaded); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Minus className="w-2 h-2" /></button>
+                            <button type="button" aria-label="Decrease end by 250 ms" onClick={(e) => { e.stopPropagation(); adjustCardEnd(us.id, -SYNC_TIME_STEP, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Minus className="w-2 h-2" /></button>
                             <span className={`text-[8px] font-mono min-w-[40px] text-center ${stepDuration === 0 ? 'text-slate-600' : 'text-amber-300'}`}>{formatShort(stepStart + stepDuration)}</span>
-                            <button type="button" aria-label="Increase end by 250 ms" onClick={(e) => { e.stopPropagation(); adjustCardEnd(us.id, SYNC_TIME_STEP, us.isPreloaded); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] hover:text-blue-300 hover:border-blue-500/30 transition-all"><Plus className="w-2 h-2" /></button>
-                          </div>
+                            <button type="button" aria-label="Increase end by 250 ms" disabled={idx === lastEndIndex && narrationEnd - stepEnd <= 1e-9} onClick={(e) => { e.stopPropagation(); adjustCardEnd(us.id, SYNC_TIME_STEP, idx); }} className="flex items-center justify-center w-4 h-4 rounded bg-[#0d0d18] text-slate-500 border border-[#2a2a4e] enabled:hover:text-blue-300 enabled:hover:border-blue-500/30 disabled:opacity-40 transition-all"><Plus className="w-2 h-2" /></button>
+                          </div>}
                             </>
                           )}
                           {/* Merge checkbox — plays with previous card */}
-                          {idx > 0 && (
+                          {canMerge && !preload && (
                             <label className="flex items-center gap-1 mt-0.5 cursor-pointer" onClick={(e) => e.stopPropagation()}>
                               <input type="checkbox" checked={isMerged} onChange={() => toggleMerge(us.id)} className="w-2.5 h-2.5 accent-purple-500 cursor-pointer" />
                               <span className={`text-[7px] ${isMerged ? 'text-purple-400' : 'text-slate-600'}`}>Merge</span>
+                            </label>
+                          )}
+                          {preloadableStepIds.has(us.id) && (
+                            <label data-preload-control className="flex items-center gap-1.5 text-[9px] text-slate-300" onClick={event => event.stopPropagation()}>
+                              <input type="checkbox" name="preload" checked={preload} onChange={() => {
+                                if (previewingStepId === us.id) stopPreview();
+                                onTogglePreload(us.id);
+                              }} className="h-3 w-3 accent-cyan-500" />
+                              Preload
                             </label>
                           )}
                         </div>

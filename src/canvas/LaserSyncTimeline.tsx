@@ -8,6 +8,7 @@
  */
 
 import PanelScrollArea from './PanelScrollArea';
+import { BoundedNarration, type NarrationSource } from './BoundedNarration';
 import { useCallback, useRef, useState, useMemo, useEffect } from 'react';
 import { Play, Pause, Trash2, ChevronDown, Minus, Plus, Upload } from 'lucide-react';
 import type { LaserStroke } from './types';
@@ -90,7 +91,9 @@ interface LaserSyncTimelineProps {
   /** Last stroke time from previous pages (for default timing on page 2+) */
   prevPageLastStrokeTime: number;
   /* Audio — reuses the same global audio as Audio Sync */
-  audioFileUrl: string | null;
+  audioSource: NarrationSource | null;
+  onPauseNarration: () => void;
+  onPlaybackError: () => void;
   onAudioFileChange: (file: File | null) => void;
   isPlaying: boolean;
   onPlayPause: () => void;
@@ -110,7 +113,9 @@ export default function LaserSyncTimeline({
   currentPageId,
   currentCameraGroupIdx,
   prevPageLastStrokeTime,
-  audioFileUrl,
+  audioSource,
+  onPauseNarration,
+  onPlaybackError,
   onAudioFileChange,
   isPlaying,
   onPlayPause,
@@ -244,52 +249,12 @@ export default function LaserSyncTimeline({
     e.target.value = '';
   }, [onAudioFileChange]);
 
-  // ─── Per-card audio preview ─────────────────────────────────────────────
-  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
-  const previewEndTimeRef = useRef<number>(0);
+  const previewAudioRef = useRef<BoundedNarration | null>(null);
   const [previewingStepId, setPreviewingStepId] = useState<string | null>(null);
 
-  const previewBlobUrlRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!audioFileUrl) { previewBlobUrlRef.current = null; previewAudioRef.current = null; return; }
-    let cancelled = false;
-    fetch(audioFileUrl)
-      .then(r => r.blob())
-      .then(blob => {
-        if (cancelled) return;
-        const url = URL.createObjectURL(blob);
-        previewBlobUrlRef.current = url;
-        const audio = new Audio(url);
-        audio.preload = 'auto';
-        previewAudioRef.current = audio;
-
-        const handleTimeUpdate = () => {
-          if (previewEndTimeRef.current > 0 && audio.currentTime >= previewEndTimeRef.current) {
-            audio.pause();
-            previewEndTimeRef.current = 0;
-            setPreviewingStepId(null);
-          }
-        };
-        audio.addEventListener('timeupdate', handleTimeUpdate);
-        audio.addEventListener('ended', () => { previewEndTimeRef.current = 0; setPreviewingStepId(null); });
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
-        previewAudioRef.current.src = '';
-        previewAudioRef.current = null;
-      }
-      if (previewBlobUrlRef.current) URL.revokeObjectURL(previewBlobUrlRef.current);
-      previewBlobUrlRef.current = null;
-    };
-  }, [audioFileUrl]);
-
   const stopPreview = useCallback(() => {
-    if (previewAudioRef.current) previewAudioRef.current.pause();
-    previewEndTimeRef.current = 0;
+    previewAudioRef.current?.pause();
+    previewAudioRef.current = null;
     setPreviewingStepId(null);
     cancelAnimationFrame(previewAnimRef.current);
     setPreviewingId(null);
@@ -302,25 +267,11 @@ export default function LaserSyncTimeline({
 
   /** Play audio + draw stroke visually in sync for a single card */
   const playCardPreview = useCallback((id: string, stroke: LaserStroke, idx: number) => {
-    // Stop any running preview
-    if (previewAudioRef.current) previewAudioRef.current.pause();
-    cancelAnimationFrame(previewAnimRef.current);
-    previewEndTimeRef.current = 0;
+    stopPreview();
+    if (previewingStepId === id) return;
 
-    // Toggle off if clicking same card
-    if (previewingStepId === id) {
-      setPreviewingStepId(null);
-      setPreviewingId(null);
-      const canvas = document.querySelector('.laser-preview-canvas') as HTMLCanvasElement;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
-      }
-      return;
-    }
-
-    const audio = previewAudioRef.current;
     const cardStart = getStartTime(id, idx);
+    if (audioSource && cardStart >= audioSource.duration) return;
     const path = stroke.path;
     const hasTimestamps = path.length > 1 && path[path.length - 1].t > 0;
     const recordedDurMs = hasTimestamps ? path[path.length - 1].t : path.length * 50;
@@ -329,11 +280,15 @@ export default function LaserSyncTimeline({
     setPreviewingStepId(id);
     setPreviewingId(id);
 
-    // Start audio from absolute time (cardStart IS the absolute time now)
-    if (audio && audioFileUrl) {
-      audio.currentTime = cardStart;
-      previewEndTimeRef.current = cardStart + recordedDurSec + 0.5;
-      audio.play().catch(() => {});
+    let audio: BoundedNarration | undefined;
+    if (audioSource) {
+      onPauseNarration();
+      const stopIfCurrent = () => { if (previewAudioRef.current === audio) stopPreview(); };
+      audio = new BoundedNarration(audioSource, [], () => {}, stopIfCurrent);
+      previewAudioRef.current = audio;
+      void audio.playRange(cardStart, cardStart + recordedDurSec + 0.5).catch(() => {
+        if (previewAudioRef.current === audio) { stopPreview(); onPlaybackError(); }
+      });
     }
 
     // Visual rAF loop
@@ -350,7 +305,11 @@ export default function LaserSyncTimeline({
     const animStartWall = performance.now();
 
     const animate = () => {
-      const elapsedMs = performance.now() - animStartWall;
+      if (audio?.seeking) {
+        previewAnimRef.current = requestAnimationFrame(animate);
+        return;
+      }
+      const elapsedMs = audio ? (audio.currentTime - cardStart) * 1000 : performance.now() - animStartWall;
 
       let pointCount: number;
       if (elapsedMs >= recordedDurMs) {
@@ -415,19 +374,16 @@ export default function LaserSyncTimeline({
     };
 
     previewAnimRef.current = requestAnimationFrame(animate);
-  }, [audioFileUrl, getStartTime, previewingStepId, editor]);
+  }, [audioSource, getStartTime, previewingStepId, editor, onPauseNarration, onPlaybackError, stopPreview]);
 
-  // Cleanup on unmount
   useEffect(() => {
+    stopPreview();
     return () => {
       cancelAnimationFrame(previewAnimRef.current);
-      if (previewAudioRef.current) {
-        previewAudioRef.current.pause();
-        previewAudioRef.current.src = '';
-      }
-      if (previewBlobUrlRef.current) URL.revokeObjectURL(previewBlobUrlRef.current);
+      previewAudioRef.current?.pause();
+      previewAudioRef.current = null;
     };
-  }, []);
+  }, [audioSource, stopPreview]);
 
   // No page separators needed — per-page view
 
@@ -441,14 +397,14 @@ export default function LaserSyncTimeline({
           {duration > 0 && <span className="text-[10px] text-slate-600">· {formatShort(duration)}</span>}
         </div>
         <div className="flex items-center gap-1.5">
-          {!audioFileUrl ? (
+          {!audioSource ? (
             <button onClick={() => fileInputRef.current?.click()} className="flex items-center gap-1 text-[9px] text-red-400 hover:text-red-300 px-2 py-0.5 rounded border border-red-500/20 hover:bg-red-500/10">
               <Upload className="w-3 h-3" /> Upload Audio
             </button>
           ) : (
             <>
               <button
-                onClick={() => { onPlayPause(); }}
+                onClick={() => { stopPreview(); onPlayPause(); }}
                 className={`flex items-center gap-1 text-[9px] px-2 py-0.5 rounded border transition-all ${isPlaying ? 'text-red-300 border-red-500/30 bg-red-500/10' : 'text-slate-400 border-[#2a2a4e] hover:text-red-300 hover:border-red-500/30'}`}
               >
                 {isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
@@ -482,7 +438,7 @@ export default function LaserSyncTimeline({
                 const startTime = getStartTime(stroke.id, idx);
                 const recordedDur = getRecordedDuration(stroke);
                 const strokeEnd = startTime + recordedDur;
-                const isActive = audioFileUrl && currentTime >= startTime && currentTime < strokeEnd;
+                const isActive = audioSource && currentTime >= startTime && currentTime < strokeEnd;
                 const displayNum = idx + 1;
 
                 return (

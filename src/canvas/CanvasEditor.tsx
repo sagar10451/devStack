@@ -9,8 +9,9 @@ import { StickyNoteShapeUtil } from './shapes/StickyNoteShape';
 import { ChapterNameShapeUtil } from './shapes/ChapterNameShape';
 import { IntroShapeUtil, IntroPlaybackContext } from './intro/IntroShape';
 import { INTRO_EDITING, type IntroPlayback } from './intro/playback';
+import { PlaybackImageShapeUtil, WarmedPlaybackImages } from './PlaybackImageShape';
 
-const customShapeUtils = [CodeBlockShapeUtil, MarkdownBlockShapeUtil, GlowNotesShapeUtil, StickyNoteShapeUtil, ChapterNameShapeUtil, IntroShapeUtil];
+const customShapeUtils = [CodeBlockShapeUtil, MarkdownBlockShapeUtil, GlowNotesShapeUtil, StickyNoteShapeUtil, ChapterNameShapeUtil, IntroShapeUtil, PlaybackImageShapeUtil];
 const CanvasToolSwitch = createContext<(() => void) | undefined>(undefined);
 function LessonToolbar() {
   const onSwitchTool = useContext(CanvasToolSwitch);
@@ -39,6 +40,7 @@ interface CanvasEditorProps {
   onLoadError?: (error: Error) => void;
   introPlayback?: IntroPlayback;
   onSwitchTool?: () => void;
+  warmedPlaybackImages?: ReadonlyMap<string, HTMLImageElement>;
 }
 
 export default memo(function CanvasEditor({
@@ -49,6 +51,7 @@ export default memo(function CanvasEditor({
   onLoadError,
   introPlayback = INTRO_EDITING,
   onSwitchTool,
+  warmedPlaybackImages,
 }: CanvasEditorProps) {
   const editorRef = useRef<Editor | null>(null);
 
@@ -73,13 +76,14 @@ export default memo(function CanvasEditor({
 
   return (
     <div className="w-full h-full lesson-canvas-editor">
-      <CanvasToolSwitch.Provider value={onSwitchTool}><IntroPlaybackContext.Provider value={introPlayback}><Tldraw
+      <CanvasToolSwitch.Provider value={onSwitchTool}><IntroPlaybackContext.Provider value={introPlayback}>
+      <WarmedPlaybackImages.Provider value={warmedPlaybackImages}><Tldraw
         onMount={handleMount}
         hideUi={hideUi}
         shapeUtils={customShapeUtils}
         colorScheme="dark"
         components={canvasComponents}
-      /></IntroPlaybackContext.Provider></CanvasToolSwitch.Provider>
+      /></WarmedPlaybackImages.Provider></IntroPlaybackContext.Provider></CanvasToolSwitch.Provider>
     </div>
   );
 });

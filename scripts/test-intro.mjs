@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import puppeteer from 'puppeteer-core';
 import { getBrushGeometry } from '../src/canvas/brushMask.ts';
+import { computeTimedEntries } from '../src/canvas/audioTimingUtils.ts';
 
 const base = process.env.VIDEO_TEST_URL || 'http://127.0.0.1:5173';
 const directory = await mkdtemp(join(tmpdir(), 'devstack-intro-test-'));
@@ -44,10 +45,6 @@ try {
         if (this.volume === .2) window.__chapterSounds++;
       }
       if (this.src.endsWith('/sounds/intro-sheen.wav')) window.__sheenStarts.push(performance.now());
-      if (this.src.startsWith('blob:')) {
-        window.__narrationStarts.push({ time: this.currentTime, startedAt: performance.now() });
-        window.__narration = this;
-      }
       return play.call(this);
     };
   });
@@ -67,6 +64,13 @@ try {
   const errors = [];
   page.on('pageerror', error => { errors.push(error.message); console.log('Intro page error:', error.message); });
   await page.goto(`${base}/__intro-test`);
+  await page.evaluate(async () => {
+    const { trackNarration } = await import('/scripts/intro-test-harness.tsx');
+    trackNarration((audio, time) => {
+      window.__narrationStarts.push({ time, startedAt: performance.now() });
+      window.__narration = audio;
+    });
+  });
   await page.evaluate(async lesson => {
     const { mountLesson } = await import('/scripts/intro-test-harness.tsx');
     mountLesson(lesson);
@@ -186,6 +190,7 @@ try {
       return setCamera.call(this, camera, options);
     };
   }, first.pages[1].id);
+  await page.waitForSelector('[data-tool="playback"]:not([disabled])');
   await page.click('[data-tool="playback"]');
   try { await page.waitForSelector('[data-intro-electricity]', { timeout: 6000 }); }
   catch (error) {
@@ -249,7 +254,7 @@ try {
     window.__gapProbe = probe.animate([{ opacity: .1 }, { opacity: .4 }], { duration: 1000, iterations: Infinity });
     window.__narration.currentTime = window.__narration.duration - .15;
   });
-  await page.waitForFunction(() => window.__narration.ended && window.__gapProbe.playState === 'paused');
+  await page.waitForFunction(() => window.__narration.paused && window.__narration.currentTime === window.__narration.duration && window.__gapProbe.playState === 'paused');
   const holding = () => page.evaluate(() => ({
     pageId: window.__introEditor.getCurrentPageId(), frameTime: window.__gapProbe.currentTime,
   }));
@@ -329,6 +334,80 @@ try {
     const editor = window.__introEditor;
     return editor.getPages().length === 3 && editor.getCurrentPage().name === 'Page 3';
   });
+
+  const jumpLesson = structuredClone(saved);
+  const targetPage = first.pages[2].id;
+  const targetStep = jumpLesson.animationSteps.find(step => step.id === 'green');
+  targetStep.animation = 'appear';
+  const laterHighlight = { ...jumpLesson.highlightRegions.find(region => region.id === firstHighlightId),
+    id: 'page-three-highlight', stepId: 'page-three-highlight', pageId: targetPage, imageShapeId: 'shape:green', soundEnabled: false };
+  jumpLesson.highlightRegions.push(laterHighlight);
+  jumpLesson.animationSteps.push({ ...jumpLesson.animationSteps.find(step => step.id === firstHighlightId),
+    id: laterHighlight.stepId, pageId: targetPage, shapeIds: ['shape:green'], cameraPosition: undefined });
+  for (const step of jumpLesson.animationSteps) delete step.audio;
+  jumpLesson.pageSubtitleVisible = [targetPage];
+  jumpLesson.pageSubtitles = { [targetPage]: 'Page 3 subtitle' };
+  jumpLesson.pageSubtitleModes = { [targetPage]: 'animate' };
+  const subtitleId = `__subtitle__${targetPage}`;
+  Object.assign(jumpLesson.globalAudioDurations, { [subtitleId]: 0, green: .75 });
+  const pageThreeStart = computeTimedEntries({ steps: jumpLesson.animationSteps, pageIds: first.pages.map(p => p.id),
+    durations: jumpLesson.globalAudioDurations, pageTopicVisible: new Set(jumpLesson.pageTopicVisible),
+    pageSubtitleVisible: new Set(jumpLesson.pageSubtitleVisible), pageTopicModes: jumpLesson.pageTopicModes ?? {},
+    pageSubtitleModes: jumpLesson.pageSubtitleModes }).find(entry => entry.id === subtitleId).start;
+  assert.ok(pageThreeStart > 0);
+
+  const playFromPageThree = async (lesson, expectedStart, rough = false) => {
+    await page.goto(`${base}/__intro-test`, { waitUntil: 'domcontentloaded' });
+    await page.evaluate(async lesson => {
+      const { mountLesson, trackNarration } = await import('/scripts/intro-test-harness.tsx');
+      trackNarration((audio, time) => {
+        window.__narrationStarts.push({ time, startedAt: performance.now() });
+        window.__narration = audio;
+      });
+      mountLesson(lesson);
+    }, lesson);
+    await page.waitForFunction(() => window.__introEditor?.getIsReadonly());
+    if (rough) {
+      await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Locked').click());
+      await page.click('[data-mode-btn]');
+      await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === '📝 Rough').click());
+      await page.waitForFunction(() => document.querySelector('[data-mode-btn]')?.textContent.includes('Rough'));
+      await page.evaluate(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Unlocked').click());
+    }
+    const jumpSelect = '[data-tool="pagejump"]';
+    await page.waitForSelector(`${jumpSelect} option[value="${targetPage}"]`);
+    await page.select(jumpSelect, targetPage);
+    await page.waitForFunction(id => window.__introEditor.getCurrentPageId() === id && !document.querySelector('#page-jump-hide'), {}, targetPage);
+    await page.evaluate(() => {
+      const editor = window.__introEditor;
+      const setPage = editor.setCurrentPage;
+      window.__playbackPages = [];
+      editor.setCurrentPage = function (id) { window.__playbackPages.push(id); return setPage.call(this, id); };
+    });
+    await page.waitForSelector('[data-tool="playback"]:not([disabled])');
+    await page.click('[data-tool="playback"]');
+    await page.waitForFunction(() => window.__narrationStarts.length > 0);
+    assert.equal(await page.evaluate(() => window.__narrationStarts[0].time), expectedStart);
+    await page.waitForSelector('[data-shape-id="shape:green"] img', { visible: true });
+    if (!rough) await page.waitForSelector(`[data-region-id="${laterHighlight.id}"]`, { visible: true });
+    const result = await page.evaluate(() => ({ currentPage: window.__introEditor.getCurrentPageId(),
+      pages: window.__playbackPages, sheen: window.__sheenStarts, chapterSounds: window.__chapterSounds, highlightSounds: window.__highlightSounds }));
+    assert.equal(result.currentPage, targetPage);
+    assert.ok(result.pages.every(id => id === targetPage), 'playback must stay on the selected page');
+    assert.deepEqual(result.sheen, []);
+    assert.equal(result.chapterSounds, 0);
+    assert.equal(result.highlightSounds, 0, 'earlier pages must stay silent');
+  };
+  await playFromPageThree(jumpLesson, pageThreeStart);
+
+  const roughLesson = structuredClone(jumpLesson);
+  roughLesson.includeIntro = false;
+  roughLesson.pageSubtitleVisible = [];
+  const cameraGroups = roughLesson.animationSteps.filter(step => step.cameraPosition && step.pageId !== introPage);
+  cameraGroups.forEach((step, index) => { step.audioStartTime = step.pageId === targetPage ? 5.25 : index + 1; });
+  await playFromPageThree(roughLesson, 5.25, true);
+  assert.deepEqual(errors, []);
+  console.log('Jump to Page 3 starts narration and animation at the selected page in Audio Sync and Rough mode.');
   console.log('Intro UI checks passed: default off, enabling, skipping, restoring, existing content, editable title, PNG registration, reopening, manual effects and Quick Play.');
 } finally { await browser.close(); }
 

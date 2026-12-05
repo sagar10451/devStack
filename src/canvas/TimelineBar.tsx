@@ -688,7 +688,7 @@ export default function TimelineBar({
               const displayNum = pageLocalIndex + 1;
               const isHelper = roughMode && helperShapeIds?.has(step.shapeIds[0]);
               const isMoveMenuOpen = moveMenuStepId === step.id;
-              const isPreloaded = step.animation === 'none' && (step.action || 'enter') === 'enter';
+              const isPreloaded = step.preload || step.animation === 'none' && (step.action || 'enter') === 'enter';
               // Find the global index for data-timeline-index (used by auto-scroll)
               const globalIndex = stepIndexById.get(step.id) ?? -1;
 

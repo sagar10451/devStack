@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compileVideoTimeline, shapeStateAt, videoGapFrame, videoStateAt, videoPreflight, includedVideoRecords } from '../src/canvas/video/timeline.ts';
-import { computeGoNextTimes, computeTimedEntries } from '../src/canvas/audioTimingUtils.ts';
+import { computeGoNextTimes, computeTimedEntries, pageBoundaryDurationKey, pageEntryEndKey, preloadDelayKey, timelineCardTimes } from '../src/canvas/audioTimingUtils.ts';
 import { createFramePlan, reuseUntilFrame } from '../src/canvas/video/framePlan.ts';
 import { SWIPE_SECONDS, swipeProgressAt, swipeRevealAt } from '../src/canvas/swipeReveal.ts';
 import { INTRO_ELECTRIC_SECONDS, logoSheenStateAt, introPlaybackAt } from '../src/canvas/intro/playback.ts';
@@ -131,6 +131,115 @@ test('overlay-only steps and timing-only steps never hide their base image', () 
   const timing = compileVideoTimeline(lesson([step('wait', { action: 'none' })]));
   assert.equal(shapeStateAt(timing, 'shape:a', 0).visible, true);
 });
+test('leading Preload shows a static image and heading on the previous page end', () => {
+  const onPage = { pageId: 'page:b', shapeIds: ['shape:b'] };
+  const source = lesson([step('red'), step('green', onPage), step('heading', { ...onPage, label: BRUSH_HIGHLIGHT_LABEL }), step('later', { ...onPage, action: 'none', shapeIds: [] })]);
+  source.globalAudioDurations = { red: .5, green: 1, heading: 4, later: .5, __merge_heading: 1 };
+  const brush = { points: [{ x: .1, y: .1 }, { x: .3, y: .1 }], radiusX: .02, radiusY: .02 };
+  source.highlightRegions = [{ id: 'heading', stepId: 'heading', type: 'highlight', imageShapeId: 'shape:b',
+    pageId: 'page:b', color: '#ff0', x: 0, y: 0, w: 1, h: 1, brush, path: getBrushGeometry(brush).path }];
+  const marked = structuredClone(source);
+  marked.animationSteps[1].preload = true;
+  marked.animationSteps[2].preload = true;
+  const after = compileVideoTimeline(marked);
+  assert.deepEqual(after.events.map(event => event.start), [0, .5, .5, .5]);
+  assert.equal(videoStateAt(after, .49).pageId, 'page:a');
+  assert.equal(videoStateAt(after, .5).pageId, 'page:b');
+  assert.equal(shapeStateAt(after, 'shape:b', .5).visible, true);
+  assert.equal(shapeStateAt(after, 'shape:b', .5).animation, undefined);
+  assert.equal(videoStateAt(after, .5).currentStep, 3);
+  assert.deepEqual(createFramePlan(after).dynamicWindows, []);
+});
+test('a page boundary follows the previous end and preserves the first card end and later cues', () => {
+  const page = { pageId: 'page:b', shapeIds: ['shape:b'] };
+  const source = lesson([step('red'), step('image', { ...page, preload: true }),
+    step('heading', { ...page, preload: true, label: BRUSH_HIGHLIGHT_LABEL }), step('later', page), step('next', page)]);
+  const timings = { red: .5, image: 1, heading: 0, later: .5, next: .5, [preloadDelayKey('later')]: .75 };
+  source.globalAudioDurations = timings;
+  const entries = () => computeTimedEntries({
+    steps: source.animationSteps, pageIds: ['page:a', 'page:b'], durations: timings,
+    pageTopicVisible: new Set(), pageSubtitleVisible: new Set(), pageTopicModes: {}, pageSubtitleModes: {},
+  });
+  const verify = opening => {
+    const timeline = compileVideoTimeline(source);
+    assert.deepEqual(timeline.events.map(event => event.start), [0, opening, opening, opening, 2.75]);
+    const [red, , , later] = entries();
+    assert.equal(red.start + red.duration, opening);
+    assert.equal(later.start + later.duration, 2.25);
+    assert.equal(videoStateAt(timeline, opening - .01).pageId, 'page:a');
+    assert.equal(videoStateAt(timeline, opening).currentStep, 3);
+  };
+  verify(.5);
+  timings[pageBoundaryDurationKey('red')] = .75;
+  verify(.75);
+  timings[pageBoundaryDurationKey('red')] = .25;
+  verify(.25);
+});
+
+test('editing the first timed card end shifts later cues while keeping the opening fixed', () => {
+  const page = { pageId: 'page:b', shapeIds: ['shape:b'] };
+  const source = lesson([step('outgoing'), step('image', { ...page, preload: true }), step('first', page), step('next', page)]);
+  const timings = { outgoing: 1, image: 2, first: 0, next: 2 };
+  source.globalAudioDurations = timings;
+  const entries = () => computeTimedEntries({
+    steps: source.animationSteps, pageIds: ['page:a', 'page:b'], durations: timings,
+    pageTopicVisible: new Set(), pageSubtitleVisible: new Set(), pageTopicModes: {}, pageSubtitleModes: {},
+  });
+  const starts = entries().map(card => card.start);
+  assert.deepEqual(starts, [0, 1, 1, 4]);
+  assert.equal(entries()[2].duration, 3);
+  for (const [end, expectedEnd] of [[3.75, 3.75], [0, 1], [4.25, 4.25]]) {
+    timings[pageEntryEndKey('first')] = end;
+    const edited = entries();
+    const expectedStarts = [0, 1, 1, expectedEnd];
+    assert.deepEqual(edited.map(card => card.start), expectedStarts);
+    assert.equal(edited[2].start + edited[2].duration, expectedEnd);
+    assert.deepEqual(compileVideoTimeline(source, 10).events.map(event => event.start), expectedStarts);
+  }
+  timings[pageEntryEndKey('first')] = NaN;
+  assert.equal(entries()[2].duration, 3, 'the editor falls back to the original end for an invalid value');
+  assert.throws(() => compileVideoTimeline(source, 10), /Invalid timeline duration/);
+  delete timings[pageEntryEndKey('first')];
+  timings[pageEntryEndKey('next')] = 4;
+  assert.equal(entries()[3].duration, 2, 'ordinary cards keep their existing End behavior');
+});
+
+test('page-entry End edits shift downstream pages and preserve starts of merged cards', () => {
+  const cards = [
+    ['outgoing', 'a'], ['first', 'b'], ['merged', 'b'], ['next', 'b'], ['later', 'c'], ['last', 'c'],
+  ].map(([id, pageId]) => ({ id, pageId, preloaded: false }));
+  const timings = { outgoing: 1, first: 2, merged: 1, next: 2, later: 1, last: 2, __merge_merged: 1 };
+  const baseline = timelineCardTimes(cards, timings);
+  const adjusted = timelineCardTimes(cards, {
+    ...timings,
+    [pageEntryEndKey('first')]: baseline[1].end - .25,
+    [pageEntryEndKey('later')]: baseline[4].end + .5,
+  });
+  assert.deepEqual(adjusted.map((time, index) => time.start - baseline[index].start), [0, 0, 0, -.25, -.25, .25]);
+  assert.equal(adjusted[4].end, baseline[4].end + .25);
+});
+
+test('an independent page-entry end cannot change the opening of a following page', () => {
+  const cards = ['first', 'middle', 'last'].map(id => ({ id, pageId: id, preloaded: false }));
+  const timings = { first: 1, middle: 2, last: 1, [pageEntryEndKey('middle')]: 1.25 };
+  const baseline = timelineCardTimes(cards, { first: 1, middle: 2, last: 1 });
+  assert.deepEqual(timelineCardTimes(cards, timings), baseline);
+  assert.equal(baseline[1].linkedEnd, true);
+});
+
+test('page boundaries also close the gap when there is no Preload card', () => {
+  const page = { pageId: 'page:b', shapeIds: ['shape:b'] };
+  const source = lesson([step('red'), step('green', page), step('later', page)]);
+  source.globalAudioDurations = { red: 1, green: 1, later: 1 };
+  assert.deepEqual(compileVideoTimeline(source).events.map(event => event.start), [0, 1, 3]);
+});
+
+test('a trailing merged card follows the last timed end on the outgoing page', () => {
+  const source = lesson([step('red'), step('merged'), step('green', { pageId: 'page:b', shapeIds: ['shape:b'] })]);
+  source.globalAudioDurations = { red: 1, merged: 8, __merge_merged: 1, green: 1 };
+  assert.deepEqual(compileVideoTimeline(source).events.map(event => event.start), [0, 0, 1]);
+});
+
 test('Brush Highlight needs its own queued step and exports its full reveal', () => {
   const image = step('image');
   const exit = step('exit', { action: 'exit' });
@@ -246,6 +355,19 @@ test('excluded pages do not contribute events, missing assets, or laser timing f
   source.laserStrokes = { 'page:a': [{ path: [] }] };
   assert.deepEqual(compileVideoTimeline(source).events.map(e => e.step.id), ['new']);
   assert.deepEqual(includedVideoRecords(source).assets.map(r => r.id), ['asset:b']);
+});
+test('excluding a page preserves the other pages’ cue positions when exporting narration', () => {
+  const source = lesson([
+    step('red'), step('omit', { pageId: 'page:middle' }), step('green', { pageId: 'page:b', preload: true }),
+  ]);
+  source.snapshot.document.store['page:middle'] = { id: 'page:middle', typeName: 'page', index: 'a1V' };
+  source.globalAudioDurations = { red: 1, omit: 8, green: 0 };
+  const full = compileVideoTimeline(source, 12);
+  const partial = compileVideoTimeline({ ...source, excludedPages: ['page:middle'] }, 12);
+  assert.deepEqual(partial.events.map(event => [event.step.id, event.start]), full.events
+    .filter(event => event.step.id !== 'omit').map(event => [event.step.id, event.start]));
+  assert.equal(videoStateAt(partial, 8).pageId, 'page:a');
+  assert.equal(videoStateAt(partial, 9.5).pageId, 'page:b');
 });
 test('invalid and unsupported inputs are reported before an output can be produced', () => {
   assert.throws(() => compileVideoTimeline(lesson([step('bad', { duration: -1 })])), /duration/);

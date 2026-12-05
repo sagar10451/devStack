@@ -48,6 +48,7 @@ export function createFramePlan(timeline: VideoTimeline): FramePlan {
   });
   for (const event of timeline.events) {
     at(event.start);
+    if (event.step.preload) continue;
     if (event.step.introEffect) moving(event.start, event.start + introDuration(event.step));
     const duration = Math.min(event.step.duration / 1000, timeline.lesson.globalAudioDurations?.[event.step.id] ?? Infinity);
     if (event.step.animation !== 'none' || ['move', 'teleport', 'blink'].includes(event.step.action || '')) at(event.start + duration);
@@ -62,7 +63,7 @@ export function createFramePlan(timeline: VideoTimeline): FramePlan {
   }
   for (const region of timeline.lesson.highlightRegions || []) {
     const event = events.get(region.stepId);
-    if (!event || !timeline.pages.includes(region.pageId)) continue;
+    if (!event || event.step.preload || !timeline.pages.includes(region.pageId)) continue;
     if (region.type === 'glow') {
       moving(event.start, event.start + GLOW_SECONDS);
     } else if (region.type === 'highlight' && region.brush) {

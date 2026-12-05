@@ -1479,3 +1479,7 @@ body.audio-playing-fullscreen button[title*="Switch to"] {
 .mask-fade-reveal {
   animation: mask-fade-out 0.8s ease-in-out forwards !important;
 }
+[data-outgoing-playback-frame], [data-outgoing-playback-frame] * {
+  animation: none !important;
+  transition: none !important;
+}

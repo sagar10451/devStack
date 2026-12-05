@@ -125,7 +125,7 @@ export default function VideoScene({ timeline, onReady, onError }: {
         if (value.visible && value.animation && value.animation !== 'none' && (value.elapsed < value.duration || value.animation.startsWith('idle'))) {
           seekAnimation(el, `step-anim-${value.animation}`, value.elapsed, value.duration);
           if (getComputedStyle(el).animationName === 'none') throw new Error(`Unsupported animation: ${value.animation}`);
-        } else if (value.visible && lesson.shapeAnimations[id]?.idle && lesson.shapeAnimations[id].idle !== 'none') {
+        } else if (value.visible && !value.preload && lesson.shapeAnimations[id]?.idle && lesson.shapeAnimations[id].idle !== 'none') {
           seekAnimation(el, `idle-${lesson.shapeAnimations[id].idle}`, value.elapsed);
         }
         const box = el.querySelector<HTMLElement>('.glow-notes-box');
@@ -245,7 +245,7 @@ export default function VideoScene({ timeline, onReady, onError }: {
         const bounds = editor.getShapePageBounds(region.imageShapeId as TLShapeId);
         if (!bounds) return null;
         const event = eventsById.get(region.stepId);
-        const elapsed = event ? time - event.start : -1;
+        const elapsed = event?.step.preload ? 0 : event ? time - event.start : -1;
         const mask = region.type === 'mask';
         const glow = region.type === 'glow';
         if (!mask && elapsed < 0) return null;
@@ -274,7 +274,7 @@ export default function VideoScene({ timeline, onReady, onError }: {
               stepId={region.stepId} scale={outputScale} {...style} />;
           }
           if (brushHighlight) {
-            return <BrushHighlight key={region.id} brush={brushHighlight} color={region.color} elapsed={elapsed} noSwipe={region.noSwipe}
+            return <BrushHighlight key={region.id} brush={brushHighlight} color={region.color} elapsed={elapsed} noSwipe={event?.step.preload || region.noSwipe}
               stepId={region.stepId} {...style} />;
           }
           return <FreehandSwipeMask key={region.id} path={region.path!} brush={region.brush} noBlur={region.noBlur} elapsed={elapsed < 0 ? -1 : elapsed} stepId={region.stepId} imageShapeId={region.imageShapeId} frostScale={outputScale} {...style} />;

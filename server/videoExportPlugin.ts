@@ -131,6 +131,7 @@ async function prepareAudio(job: Job, work: string, projectRoot: string) {
     regionSoundsByStep.set(region.stepId, cues);
   }
   for (const event of timeline.events) {
+    if (event.step.preload) continue;
     let sound: string | undefined, volume = .7;
     if (event.step.label === 'Highlight' || event.step.introEffect === 'chapter') {
       sound = 'highlight_line.mp3';
@@ -373,6 +374,9 @@ export function videoExportPlugin(): Plugin {
           const pathname = new URL(request.url || '/', 'http://localhost').pathname;
           const parts = pathname.split('/').filter(Boolean);
           if (!parts.length && request.method === 'POST') {
+            const localAddress = request.socket.localAddress;
+            if (!localAddress) throw new Error('Local render server address is unavailable.');
+            const renderHost = localAddress.includes(':') ? `[${localAddress}]` : localAddress;
             if ([...jobs.values()].some(job => !['complete', 'failed', 'cancelled'].includes(job.state))) return json(response, 409, { error: 'Another export is running. Wait for it or cancel it.' });
             const payload = await body(request);
             if (!payload?.lesson || !payload.options?.background || typeof payload.siteId !== 'string') throw new Error('Invalid video export request.');
@@ -383,7 +387,7 @@ export function videoExportPlugin(): Plugin {
             const job: Job = { id: randomUUID(), payload, state: 'preparing', framesRendered: 0, frameCount: timeline.frameCount, duration: timeline.duration, audioDuration: 0, controller: new AbortController() };
             jobs.set(job.id, job);
             json(response, 202, { id: job.id });
-            void renderVideoJob(job, `http://127.0.0.1:${address.port}`, server.config.root);
+            void renderVideoJob(job, `http://${renderHost}:${address.port}`, server.config.root);
             return;
           }
           const job = jobs.get(parts[0]);

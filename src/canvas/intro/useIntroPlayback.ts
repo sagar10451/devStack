@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
+import type { NarrationTransport } from '../BoundedNarration';
 import type { AnimationStep } from '../types';
 import { INTRO_ELECTRIC_SECONDS, introDuration, type IntroPlayback } from './playback';
 
-export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen, excludedPages }: {
+export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen, excludedPages, canPlaySound }: {
   locked: boolean; steps: AnimationStep[]; currentStep: number; audioPlaying: boolean;
-  audioRef: RefObject<HTMLAudioElement | null>; getAudioStarts: () => Map<string, number>;
+  audioRef: RefObject<NarrationTransport | null>; getAudioStarts: () => Map<string, number>;
   sheen: { id: string; startedAt: number } | null;
   excludedPages: ReadonlySet<string>;
+  canPlaySound: (step: AnimationStep, audioStart?: number) => boolean;
 }): IntroPlayback {
   const [elapsed, setElapsed] = useState<Record<string, number>>({});
   const starts = useRef<Record<string, number>>({});
@@ -61,7 +63,7 @@ export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, aud
         values[step.id] = Math.max(-1, Math.min(duration, time));
         if (time >= 0 && time < duration) active = true;
         if (time < 0) sounded.current.delete(step.id);
-        else if (!sounded.current.has(step.id) && time < duration) {
+        else if (!sounded.current.has(step.id) && time < duration && canPlaySound(step, audioStart)) {
           sounded.current.add(step.id);
           try {
             const audio = new Audio('/sounds/highlight_line.mp3');
@@ -75,6 +77,6 @@ export function useIntroPlayback({ locked, steps, currentStep, audioPlaying, aud
     };
     tick(performance.now());
     return () => { if (frame !== undefined) cancelAnimationFrame(frame); };
-  }, [locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen, excludedPages]);
+  }, [locked, steps, currentStep, audioPlaying, audioRef, getAudioStarts, sheen, excludedPages, canPlaySound]);
   return { locked, elapsed };
 }

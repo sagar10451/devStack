@@ -103,6 +103,8 @@ export function applyBlinkAnimation(shapeIds: string[], duration: number) {
 export interface MoveRecord {
   originalId: string;
   cloneId: string;
+  originalOpacity: number;
+  cancelPending?: () => void;
 }
 
 /**
@@ -141,14 +143,14 @@ export function applyMoveAnimation(
       opacity: 1,
     });
 
-    records.push({ originalId: id, cloneId: cloneId as unknown as string });
+    records.push({ originalId: id, cloneId: cloneId as unknown as string, originalOpacity: shape.opacity });
   }
 
   editor.updateInstanceState({ isReadonly: true });
 
   // Apply entrance animation to clones
   const cloneIds = records.map(r => r.cloneId);
-  if (cloneIds.length > 0) {
+  if (cloneIds.length > 0 && duration > 0) {
     applyStepAnimation(cloneIds, 'fadeIn', duration);
   }
 
@@ -176,13 +178,13 @@ export function applyTeleportAnimation(
     const shape = editor.getShape(id);
     if (!shape) continue;
     editor.updateShape({ id: shape.id, type: shape.type, opacity: 0 });
-    records.push({ originalId: id, cloneId: '' }); // cloneId set after timeout
+    records.push({ originalId: id, cloneId: '', originalOpacity: shape.opacity });
   }
 
   editor.updateInstanceState({ isReadonly: true });
 
   // After half duration, create clones at new position
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     editor.updateInstanceState({ isReadonly: false });
 
     for (let i = 0; i < records.length; i++) {
@@ -201,6 +203,7 @@ export function applyTeleportAnimation(
       });
 
       records[i].cloneId = cloneId as unknown as string;
+      records[i].cancelPending = undefined;
     }
 
     editor.updateInstanceState({ isReadonly: true });
@@ -211,6 +214,7 @@ export function applyTeleportAnimation(
       applyStepAnimation(cloneIds, 'fadeIn', halfDuration);
     }
   }, halfDuration);
+  for (const record of records) record.cancelPending = () => clearTimeout(timer);
 
   return records;
 }
@@ -225,10 +229,11 @@ export function rewindMoveRecords(records: MoveRecord[], editor: any) {
 
   const cloneIdsToDelete: string[] = [];
   for (const rec of records) {
+    rec.cancelPending?.();
     // Show original
     const shape = editor.getShape(rec.originalId);
     if (shape) {
-      editor.updateShape({ id: shape.id, type: shape.type, opacity: 1 });
+      editor.updateShape({ id: shape.id, type: shape.type, opacity: rec.originalOpacity });
     }
     // Collect clone for deletion
     if (rec.cloneId) {

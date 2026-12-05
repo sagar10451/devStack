@@ -56,6 +56,8 @@ export interface ShapeAnimationConfig {
 export type StepAction = 'enter' | 'exit' | 'blink' | 'move' | 'teleport' | 'swap' | 'none' | 'topicRollCall' | 'topicGlowOne' | 'logoGlow';
 
 export interface AnimationStep {
+  /** Show this card's content when its page opens. */
+  preload?: true;
   /** Frame-based intro effect, shared by presentation and video export. */
   introEffect?: 'electricity' | 'chapter';
   id: string;
